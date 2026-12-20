@@ -149,6 +149,15 @@ IOService *IOAudioHDAController::probe(IOService *provider, SInt32 *score) {
         LOG("disabled by -iahdaoff");
         return nullptr;
     }
+    if (PE_parse_boot_argn("-x", dummy, sizeof(dummy))) {
+        LOG("disabled in Safe Mode (-x)");
+        return nullptr;
+    }
+    char rootDmg[16];
+    if (PE_parse_boot_argn("root-dmg", rootDmg, sizeof(rootDmg))) {
+        LOG("disabled in Recovery/Installer (root-dmg)");
+        return nullptr;
+    }
     IOPCIDevice *device = OSDynamicCast(IOPCIDevice, provider);
     if (device && device->configRead16(kIOPCIConfigVendorID) == 0x1002) {
         uint16_t deviceID = device->configRead16(kIOPCIConfigDeviceID);
