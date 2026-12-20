@@ -15,6 +15,7 @@
 #include "IOAudioControlUserClient.h"
 
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 
@@ -338,21 +339,67 @@ bool IOAudioHDAController::startHardware() {
         break;
     }
 
-    for (int pass = 0; pass < 3 && !inputPathValid; pass++) {
-        for (uint32_t i = 0; i < numCodecs && !inputPathValid; i++) {
-            inputPathValid = findInputPath(codecs[i], pass, &inputPath);
-        }
+    uint32_t inputStreams = (gcap >> 8) & 0xF;
+    uint32_t bidirStreams = (gcap >> 3) & 0x1F;
+    numInputStreams = inputStreams;
+    totalStreams = inputStreams + outputStreams + bidirStreams;
+    if (totalStreams > kMaxStreams) totalStreams = kMaxStreams;
+
+    bool hasHeadphoneJack = false;
+    if (hasHeadphones) {
+        const hda::Codec *hpCodec = findCodec(outputPaths[hda::kOutputHeadphones].codec);
+        const hda::Widget *hpPin = hpCodec ? findWidget(hpCodec, outputPaths[hda::kOutputHeadphones].pin) : nullptr;
+        hasHeadphoneJack = hpPin && (hpPin->pinCaps & hda::kPinCapsPresence) &&
+                           hda::pinConnectivity(hpPin->config) == hda::kPinConnectivityJack;
     }
-    if (inputPathValid) {
-        char text[96];
-        if (inputPath.via) {
+    char bootArgBuf[8];
+    bool forceComboMic = PE_parse_boot_argn("iahda-combo-mic", bootArgBuf, sizeof(bootArgBuf)) ||
+                         PE_parse_boot_argn("-iahda-combo-mic", bootArgBuf, sizeof(bootArgBuf));
+    ctiaCoefEnabled = PE_parse_boot_argn("iahda-ctia", bootArgBuf, sizeof(bootArgBuf)) ||
+                      PE_parse_boot_argn("-iahda-ctia", bootArgBuf, sizeof(bootArgBuf));
+    lowLatency = PE_parse_boot_argn("-iahdalowlatency", bootArgBuf, sizeof(bootArgBuf)) != 0;
+
+    hda::InputPlan *inPlan = IONewZero(hda::InputPlan, 1);
+    if (inPlan) {
+        hda::planInputs(codecRefs, numCodecs, inputStreams, hasHeadphoneJack, forceComboMic, inPlan);
+        for (int g = 0; g < hda::kMaxInputs; g++) {
+            inputPaths[g] = inPlan->path[g];
+            inputPathValid[g] = inPlan->valid[g];
+        }
+        splitInputs = inPlan->split;
+        micSwitch = inPlan->micSwitch;
+        micJackPath = inPlan->switchJackPath;
+        hotplugExternalMic = inPlan->externalHotplug;
+        externalMicFollowsHeadphones = inPlan->externalFollowsHeadphones;
+        dellComboQuirk = inPlan->dellComboQuirk;
+        IODelete(inPlan, hda::InputPlan, 1);
+    }
+
+    if (inputPathValid[0]) {
+        char text[128];
+        if (inputPaths[0].via) {
             snprintf(text, sizeof(text), "codec %u: Pin 0x%02x -> 0x%02x -> ADC 0x%02x",
-                     inputPath.codec, inputPath.pin, inputPath.via, inputPath.adc);
+                     inputPaths[0].codec, inputPaths[0].pin, inputPaths[0].via, inputPaths[0].adc);
         } else {
-            snprintf(text, sizeof(text), "codec %u: Pin 0x%02x -> ADC 0x%02x", inputPath.codec, inputPath.pin, inputPath.adc);
+            snprintf(text, sizeof(text), "codec %u: Pin 0x%02x -> ADC 0x%02x",
+                     inputPaths[0].codec, inputPaths[0].pin, inputPaths[0].adc);
         }
         setProperty("IOAudioHDAMicPath", text);
         LOG("IOAudioHDAMicPath %s", text);
+    }
+    if (splitInputs && inputPathValid[1]) {
+        char text[160];
+        if (inputPaths[1].via) {
+            snprintf(text, sizeof(text), "codec %u: Pin 0x%02x -> 0x%02x -> ADC 0x%02x%s",
+                     inputPaths[1].codec, inputPaths[1].pin, inputPaths[1].via, inputPaths[1].adc,
+                     dellComboQuirk ? " (combo-jack)" : "");
+        } else {
+            snprintf(text, sizeof(text), "codec %u: Pin 0x%02x -> ADC 0x%02x%s",
+                     inputPaths[1].codec, inputPaths[1].pin, inputPaths[1].adc,
+                     dellComboQuirk ? " (combo-jack)" : "");
+        }
+        setProperty("IOAudioHDAExternalMicPath", text);
+        LOG("IOAudioHDAExternalMicPath %s", text);
     }
 
     bool anyOutput = false;
@@ -367,7 +414,6 @@ bool IOAudioHDAController::startHardware() {
         return false;
     }
 
-    uint32_t inputStreams = (gcap >> 8) & 0xF;
     if (!outputStreams) {
         LOG("controller has no output stream");
         setState("no-output-stream");
@@ -375,8 +421,16 @@ bool IOAudioHDAController::startHardware() {
     }
     outputStream = hda::kRegSDBase + inputStreams * hda::kSDSize;
 
+    if (hasSpeaker || hasHeadphones || hasLineOut) {
+        setDeviceTransportType(kIOAudioDeviceTransportTypeBuiltIn);
+    } else {
+        setDeviceTransportType(kIOAudioDeviceTransportTypePCI);
+    }
+
     if (vendor == 0x8086) applyIntelSettings();
     pciDevice->setBusMasterEnable(true);
+    setupPositionBuffer();
+    setupInterrupts();
 
     // Configure the codec once: power, routing, pins and EAPD stay on from now on.
     chooseSampleFormats();
@@ -441,16 +495,30 @@ bool IOAudioHDAController::createAudioDevices() {
 
     // Input: first input stream descriptor; a failure here keeps the output working.
     // Input streams come first, so the output streams start after at least one input stream.
-    if (inputPathValid && outputStream > hda::kRegSDBase) {
+    if (inputPathValid[0] && numInputStreams > 0) {
         inputStream = hda::kRegSDBase;
-        setupInput();
-        setupMicJack();
+        setupInput(0);
+        if (micSwitch) setupMicJack();
 
-        inputEngine = new IOAudioHDAEngine;
-        if (!inputEngine || !inputEngine->initWithController(this, true, 0) ||
-            activateAudioEngine(inputEngine) != kIOReturnSuccess) {
-            LOG("cannot create the input engine, output only");
-            OSSafeReleaseNULL(inputEngine);
+        inputEngines[0] = new IOAudioHDAEngine;
+        if (!inputEngines[0] || !inputEngines[0]->initWithController(this, true, 0) ||
+            activateAudioEngine(inputEngines[0]) != kIOReturnSuccess) {
+            LOG("cannot create the primary input engine, output only");
+            OSSafeReleaseNULL(inputEngines[0]);
+        }
+
+        if (splitInputs && inputPathValid[1] && numInputStreams >= 2) {
+            setupInput(1);
+            if (!hotplugExternalMic) {
+                inputEngines[1] = new IOAudioHDAEngine;
+                if (!inputEngines[1] || !inputEngines[1]->initWithController(this, true, 1) ||
+                    activateAudioEngine(inputEngines[1]) != kIOReturnSuccess) {
+                    LOG("cannot create the external microphone engine");
+                    OSSafeReleaseNULL(inputEngines[1]);
+                } else {
+                    setProperty("IOAudioHDAExternalMicDevice", true);
+                }
+            }
         }
     }
 
@@ -458,8 +526,9 @@ bool IOAudioHDAController::createAudioDevices() {
     startJackDetection();
     startDisplayWatch();
 
-    setState(inputEngine ? "engine-active-in-out" : "engine-active");
-    LOG("audio engines active (%s)", inputEngine ? "output + input" : "output");
+    bool anyInput = inputEngines[0] != nullptr || inputEngines[1] != nullptr;
+    setState(anyInput ? "engine-active-in-out" : "engine-active");
+    LOG("audio engines active (%s)", anyInput ? "output + input" : "output");
     return true;
 }
 
@@ -477,16 +546,24 @@ void IOAudioHDAController::stop(IOService *provider) {
         displayTimer->cancelTimeout();
         if (getWorkLoop()) getWorkLoop()->removeEventSource(displayTimer);
     }
+    if (interruptSource) {
+        interruptSource->disable();
+        if (registers) write32(hda::kRegINTCTL, 0);
+        if (getWorkLoop()) getWorkLoop()->removeEventSource(interruptSource);
+    }
+    disablePositionBuffer();
     super::stop(provider);
 }
 
 void IOAudioHDAController::free() {
     OSSafeReleaseNULL(engine);
-    OSSafeReleaseNULL(inputEngine);
+    for (int g = 0; g < hda::kMaxInputs; g++) OSSafeReleaseNULL(inputEngines[g]);
     for (int i = 0; i < hda::kMaxOutputs; i++) OSSafeReleaseNULL(groupEngine[i]);
+    OSSafeReleaseNULL(interruptSource);
     OSSafeReleaseNULL(jackTimer);
     OSSafeReleaseNULL(displayTimer);
     OSSafeReleaseNULL(familyTimer);
+    releasePositionBuffer();
     if (familyLoadCall) {
         if (thread_call_cancel(familyLoadCall)) release();   // drop the reference of a pending request
         thread_call_free(familyLoadCall);
@@ -515,11 +592,23 @@ void IOAudioHDAController::setState(const char *state) {
 // MARK: - Controller
 
 bool IOAudioHDAController::resetController(uint16_t *codecMask) {
+    bool restoreCgctl = false;
+    uint8_t savedCgctl = 0;
+    if (pciVendor == 0x8086 && pciDevice) {
+        savedCgctl = pciDevice->configRead8(hda::kPCIIntelCGCTL);
+        if (savedCgctl & hda::kCGCTLMISCBDCGE) {
+            pciDevice->configWrite8(hda::kPCIIntelCGCTL, static_cast<uint8_t>(savedCgctl & ~hda::kCGCTLMISCBDCGE));
+            restoreCgctl = true;
+        }
+    }
+
     // Firmware may leave the CORB/RIRB engines running. The Immediate
     // Command interface only works while they are stopped.
     write8(hda::kRegCORBCTL, read8(hda::kRegCORBCTL) & ~hda::kCORBCTLRun);
     write8(hda::kRegRIRBCTL, read8(hda::kRegRIRBCTL) & ~hda::kRIRBCTLDMARun);
     write32(hda::kRegINTCTL, 0);
+    write32(hda::kRegDPLBASE, 0);
+    write32(hda::kRegDPUBASE, 0);
 
     // Clear stale codec status bits (write 1 to clear).
     write16(hda::kRegSTATESTS, hda::kSTATESTSMask);
@@ -530,6 +619,7 @@ bool IOAudioHDAController::resetController(uint16_t *codecMask) {
     while (read32(hda::kRegGCTL) & hda::kGCTLReset) {
         if (++wait > 1000) {
             LOG("controller did not enter reset");
+            if (restoreCgctl) pciDevice->configWrite8(hda::kPCIIntelCGCTL, savedCgctl);
             return false;
         }
         IODelay(100);
@@ -542,6 +632,7 @@ bool IOAudioHDAController::resetController(uint16_t *codecMask) {
     while (!(read32(hda::kRegGCTL) & hda::kGCTLReset)) {
         if (++wait > 1000) {
             LOG("controller did not leave reset");
+            if (restoreCgctl) pciDevice->configWrite8(hda::kPCIIntelCGCTL, savedCgctl);
             return false;
         }
         IODelay(100);
@@ -553,6 +644,8 @@ bool IOAudioHDAController::resetController(uint16_t *codecMask) {
         IOSleep(1);
         mask = read16(hda::kRegSTATESTS) & hda::kSTATESTSMask;
     }
+
+    if (restoreCgctl) pciDevice->configWrite8(hda::kPCIIntelCGCTL, savedCgctl);
 
     LOG("reset done, STATESTS=0x%04x", mask);
     *codecMask = mask;
@@ -656,6 +749,10 @@ OSDictionary *IOAudioHDAController::probeCodec(uint32_t address) {
                 codec->audioGroup = static_cast<uint8_t>(fg);
                 codec->vendorID = vendorID;
                 codec->subsystemID = subsystem;
+                uint32_t afgPCM = 0;
+                if (getParameter(address, fg, hda::kParamPCMSupport, &afgPCM)) {
+                    codec->pcmCaps = afgPCM;
+                }
                 codecs[numCodecs++] = codec;
 
                 OSArray *widgets = probeWidgets(codec);
@@ -714,6 +811,13 @@ OSArray *IOAudioHDAController::probeWidgets(hda::Codec *codec) {
             snprintf(pin, sizeof(pin), " pincaps=0x%08x cfg=0x%08x [%s %s]",
                      widget->pinCaps, widget->config, pinPortName(widget->config), pinDeviceName(widget->config));
             strlcat(line, pin, sizeof(line));
+        } else if (widget->type == hda::kWidgetAudioOut || widget->type == hda::kWidgetAudioIn) {
+            uint32_t pcm = 0;
+            if ((caps & hda::kWidgetCapsFormatOverride) && getParameter(codec->address, node, hda::kParamPCMSupport, &pcm) && pcm) {
+                widget->pcmCaps = pcm;
+            } else {
+                widget->pcmCaps = codec->pcmCaps;
+            }
         }
 
         if (caps & hda::kWidgetCapsConnList) {
@@ -986,11 +1090,12 @@ void IOAudioHDAController::chooseSampleFormats() {
             if (outputFormat[a] != outputFormat[b]) outputFormat[a] = outputFormat[b] = hda::kFormat48k16Stereo;
         }
     }
-    inputFormat = hda::kFormat48k16Stereo;
-    if (inputPathValid) {
-        const hda::Codec *codec = findCodec(inputPath.codec);
-        const hda::Widget *adc = codec ? findWidget(codec, inputPath.adc) : nullptr;
-        inputFormat = converterFormat(codec, adc, false);
+    for (int g = 0; g < hda::kMaxInputs; g++) {
+        inputFormat[g] = hda::kFormat48k16Stereo;
+        if (!inputPathValid[g]) continue;
+        const hda::Codec *codec = findCodec(inputPaths[g].codec);
+        const hda::Widget *adc = codec ? findWidget(codec, inputPaths[g].adc) : nullptr;
+        inputFormat[g] = converterFormat(codec, adc, false);
     }
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (outputPathValid[i]) {
@@ -998,24 +1103,89 @@ void IOAudioHDAController::chooseSampleFormats() {
                 outputFormat[i] == hda::kFormat48k24Stereo ? 24 : 16);
         }
     }
-    if (inputPathValid) {
-        LOG("input (codec %u, ADC 0x%02x): %d-bit samples", inputPath.codec, inputPath.adc,
-            inputFormat == hda::kFormat48k24Stereo ? 24 : 16);
+    for (int g = 0; g < hda::kMaxInputs; g++) {
+        if (inputPathValid[g]) {
+            LOG("input[%d] (codec %u, ADC 0x%02x): %d-bit samples", g, inputPaths[g].codec, inputPaths[g].adc,
+                inputFormat[g] == hda::kFormat48k24Stereo ? 24 : 16);
+        }
     }
 }
 
-// The format of one engine: an input has its own converter; an output device plays through
-// the converters of its outputs (all of them when one device serves every output), so it is
-// 24-bit only when each of those converters is.
 uint16_t IOAudioHDAController::streamFormatFor(bool input, int group) const {
-    if (input) return inputFormat == hda::kFormat48k24Stereo ? hda::kFormat48k24Stereo : hda::kFormat48k16Stereo;
+    if (input) {
+        if (group < 0 || group >= hda::kMaxInputs) return hda::kFormat48k16Stereo;
+        return inputFormat[group] ? inputFormat[group] : hda::kFormat48k16Stereo;
+    }
     bool any = false;
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i] || groupOf(i) != group) continue;
         any = true;
-        if (outputFormat[i] != hda::kFormat48k24Stereo) return hda::kFormat48k16Stereo;
+        if (outputFormat[i] != hda::kFormat48k24Stereo) return outputFormat[i] ? outputFormat[i] : hda::kFormat48k16Stereo;
     }
     return any ? hda::kFormat48k24Stereo : hda::kFormat48k16Stereo;
+}
+
+uint32_t IOAudioHDAController::getPCMCaps(bool input, int group) const {
+    uint32_t caps = 0;
+    if (input) {
+        if (group >= 0 && group < hda::kMaxInputs && inputPathValid[group]) {
+            const hda::Codec *codec = findCodec(inputPaths[group].codec);
+            const hda::Widget *adc = codec ? findWidget(codec, inputPaths[group].adc) : nullptr;
+            if (adc && adc->pcmCaps) caps = adc->pcmCaps;
+            else if (codec && codec->pcmCaps) caps = codec->pcmCaps;
+        }
+        return caps ? caps : hda::kPCMDefault48k16;
+    }
+    if (splitOutputs) {
+        if (group >= 0 && group < hda::kMaxOutputs && outputPathValid[group]) {
+            const hda::Codec *codec = findCodec(outputPaths[group].codec);
+            const hda::Widget *dac = codec ? findWidget(codec, outputPaths[group].dac) : nullptr;
+            if (dac && dac->pcmCaps) caps = dac->pcmCaps;
+            else if (codec && codec->pcmCaps) caps = codec->pcmCaps;
+            // Keep digital HDMI/DP/SPDIF outputs at 48k/16-bit safe unless explicitly analog.
+            if (outputKind[group] == hda::kKindDigital || outputKind[group] == hda::kKindHDMI) {
+                caps = (caps & ~hda::kPCMBit24) | hda::kPCMBit16;
+            }
+        }
+        return caps ? caps : hda::kPCMDefault48k16;
+    }
+    bool first = true;
+    for (int i = 0; i < hda::kMaxOutputs; i++) {
+        if (!outputPathValid[i]) continue;
+        const hda::Codec *codec = findCodec(outputPaths[i].codec);
+        const hda::Widget *dac = codec ? findWidget(codec, outputPaths[i].dac) : nullptr;
+        uint32_t c = (dac && dac->pcmCaps) ? dac->pcmCaps : (codec ? codec->pcmCaps : 0);
+        if (!c) continue;
+        caps = first ? c : (caps & c);
+        first = false;
+    }
+    return caps ? caps : hda::kPCMDefault48k16;
+}
+
+void IOAudioHDAController::setConverterFormat(bool input, int group, uint16_t format) {
+    if (!format) return;
+    if (input) {
+        if (group < 0 || group >= hda::kMaxInputs) return;
+        inputFormat[group] = format;
+        if (inputPathValid[group]) sendVerb16(inputPaths[group].codec, inputPaths[group].adc, hda::kVerbSetConverterFormat, format);
+        return;
+    }
+    if (group < 0 || group >= hda::kMaxOutputs) return;
+    outputFormat[group] = format;
+    if (splitOutputs) {
+        if (!outputPathValid[group]) return;
+        sendVerb16(outputPaths[group].codec, outputPaths[group].dac, hda::kVerbSetConverterFormat, format);
+        if (group == mirrorGroup) {
+            for (int k = 0; k < numMirrors; k++) {
+                sendVerb16(mirrorPaths[k].codec, mirrorPaths[k].dac, hda::kVerbSetConverterFormat, format);
+            }
+        }
+        return;
+    }
+    for (int i = 0; i < hda::kMaxOutputs; i++) {
+        if (!outputPathValid[i] || groupOf(i) != group) continue;
+        sendVerb16(outputPaths[i].codec, outputPaths[i].dac, hda::kVerbSetConverterFormat, format);
+    }
 }
 
 void IOAudioHDAController::setupOutputs() {
@@ -1052,13 +1222,13 @@ void IOAudioHDAController::publishVolume(const char *key, uint32_t codec, uint32
 
 bool IOAudioHDAController::getVolumeRange(bool input, int group, uint32_t *numSteps, uint32_t *stepSize, uint32_t *offset) const {
     if (input) {
-        if (!hasInputVolume) return false;
-        *numSteps = inputSteps;
-        *stepSize = inputStepSize;
-        *offset   = inputOffset;
+        if (group < 0 || group >= hda::kMaxInputs || !hasInputVolume[group]) return false;
+        *numSteps = inputSteps[group];
+        *stepSize = inputStepSize[group];
+        *offset   = inputOffset[group];
         return true;
     }
-    if (!numVolumeNodes[group]) return false;
+    if (group < 0 || group >= hda::kMaxOutputs || !numVolumeNodes[group]) return false;
     *numSteps = volumeSteps[group];
     *stepSize = volumeStepSize[group];
     *offset   = volumeOffset[group];
@@ -1067,9 +1237,9 @@ bool IOAudioHDAController::getVolumeRange(bool input, int group, uint32_t *numSt
 
 void IOAudioHDAController::setVolume(bool input, int group, uint32_t gain, bool mute) {
     if (input) {
-        if (!hasInputVolume) return;
-        if (gain > inputSteps) gain = inputSteps;
-        const VolumeNode &v = inputVolumeNode;
+        if (group < 0 || group >= hda::kMaxInputs || !hasInputVolume[group]) return;
+        if (gain > inputSteps[group]) gain = inputSteps[group];
+        const VolumeNode &v = inputVolumeNode[group];
         uint32_t payload = (v.inputAmp ? hda::kAmpInput : hda::kAmpOutput) | hda::kAmpLeft | hda::kAmpRight |
                            (static_cast<uint32_t>(v.index) << 8) | (mute ? 0x80 : 0) | gain;
         sendVerb16(v.codec, v.node, hda::kVerbSetAmpGainMute, payload);
@@ -1126,9 +1296,10 @@ const char *IOAudioHDAController::outputDeviceName(int group) const {
 // The input device's name, shown by Audio MIDI Setup and System Information (Sound settings
 // show the data source instead). One input: named after its pin, like its data source.
 // Built-in and jack microphones on one device: the generic word, true for both.
-const char *IOAudioHDAController::inputName() const {
+const char *IOAudioHDAController::inputName(int group) const {
+    if (splitInputs) return (group == hda::kInputExternal) ? lang().externalMic : lang().internalMic;
     if (micSwitch) return lang().microphone;
-    if (!inputPathValid) return "IOAudioHDA Input";
+    if (!inputPathValid[0]) return "IOAudioHDA Input";
     const char *name = nullptr;
     inputSourceValue(&name);
     return name ? name : "IOAudioHDA Input";
@@ -1144,16 +1315,21 @@ bool IOAudioHDAController::dacShared(int index) const {
 void IOAudioHDAController::startConverters(bool input, int group, uint8_t streamTag) {
     uint32_t payload = static_cast<uint32_t>(streamTag) << 4;
     if (input) {
-        if (inputPathValid) sendVerb(inputPath.codec, inputPath.adc, hda::kVerbSetStreamChannel, payload, nullptr);
+        if (group >= 0 && group < hda::kMaxInputs && inputPathValid[group]) {
+            sendVerb16(inputPaths[group].codec, inputPaths[group].adc, hda::kVerbSetConverterFormat, inputFormat[group]);
+            sendVerb(inputPaths[group].codec, inputPaths[group].adc, hda::kVerbSetStreamChannel, payload, nullptr);
+        }
         return;
     }
     if (splitOutputs) {
         // This device takes its DAC (possibly shared): attach it to our stream, then only its pin plays.
         if (!outputPathValid[group]) return;
         if (outputKind[group] == hda::kKindHDMI) prepareHDMIStream(group);
+        sendVerb16(outputPaths[group].codec, outputPaths[group].dac, hda::kVerbSetConverterFormat, outputFormat[group]);
         sendVerb(outputPaths[group].codec, outputPaths[group].dac, hda::kVerbSetStreamChannel, payload, nullptr);
         if (group == mirrorGroup) {   // the other HDMI pins take the same stream
             for (int k = 0; k < numMirrors; k++) {
+                sendVerb16(mirrorPaths[k].codec, mirrorPaths[k].dac, hda::kVerbSetConverterFormat, outputFormat[group]);
                 sendVerb(mirrorPaths[k].codec, mirrorPaths[k].dac, hda::kVerbSetStreamChannel, payload, nullptr);
             }
         }
@@ -1172,6 +1348,7 @@ void IOAudioHDAController::startConverters(bool input, int group, uint8_t stream
         for (uint32_t j = 0; j < count; j++) seen |= (done[j] == key);
         if (seen) continue;
         done[count++] = key;
+        sendVerb16(outputPaths[i].codec, outputPaths[i].dac, hda::kVerbSetConverterFormat, outputFormat[group]);
         sendVerb(outputPaths[i].codec, outputPaths[i].dac, hda::kVerbSetStreamChannel, payload, nullptr);
     }
 }
@@ -1179,7 +1356,9 @@ void IOAudioHDAController::startConverters(bool input, int group, uint8_t stream
 void IOAudioHDAController::stopConverters(bool input, int group) {
     // Only detach the converters from the stream; pins and amps stay on (no pops).
     if (input) {
-        if (inputPathValid) sendVerb(inputPath.codec, inputPath.adc, hda::kVerbSetStreamChannel, 0, nullptr);
+        if (group >= 0 && group < hda::kMaxInputs && inputPathValid[group]) {
+            sendVerb(inputPaths[group].codec, inputPaths[group].adc, hda::kVerbSetStreamChannel, 0, nullptr);
+        }
         return;
     }
     if (splitOutputs) {
@@ -1204,45 +1383,6 @@ void IOAudioHDAController::stopConverters(bool input, int group) {
 
 // MARK: - Input path
 
-bool IOAudioHDAController::findInputPath(const hda::Codec *codec, int pass, hda::InputPath *path) const {
-    // Pass 0: built-in microphone, pass 1: microphone jack, pass 2: line in.
-    {
-        for (uint32_t i = 0; i < codec->numWidgets; i++) {
-            const hda::Widget *pin = &codec->widgets[i];
-            if (pin->type != hda::kWidgetPin || !(pin->pinCaps & hda::kPinCapsInput)) continue;
-            uint32_t connectivity = hda::pinConnectivity(pin->config);
-            uint32_t device = hda::pinDevice(pin->config);
-            if (connectivity == hda::kPinConnectivityNone) continue;
-            bool builtIn = connectivity != hda::kPinConnectivityJack;
-            if (pass == 0 && !(device == hda::kPinDeviceMicIn && builtIn)) continue;
-            if (pass == 1 && !(device == hda::kPinDeviceMicIn && !builtIn)) continue;
-            if (pass == 2 && device != hda::kPinDeviceLineIn) continue;
-
-            // Find an analog ADC that reaches this pin directly or through one selector/mixer.
-            for (uint32_t a = 0; a < codec->numWidgets; a++) {
-                const hda::Widget *adc = &codec->widgets[a];
-                if (adc->type != hda::kWidgetAudioIn || (adc->caps & hda::kWidgetCapsDigital)) continue;
-                for (uint32_t c = 0; c < adc->numConnections; c++) {
-                    if (adc->connections[c] == pin->node) {
-                        *path = { codec->address, adc->node, 0, pin->node, static_cast<uint8_t>(c), 0 };
-                        return true;
-                    }
-                    const hda::Widget *via = findWidget(codec, adc->connections[c]);
-                    if (!via || (via->type != hda::kWidgetSelector && via->type != hda::kWidgetMixer)) continue;
-                    for (uint32_t v = 0; v < via->numConnections; v++) {
-                        if (via->connections[v] == pin->node) {
-                            *path = { codec->address, adc->node, via->node, pin->node,
-                                      static_cast<uint8_t>(c), static_cast<uint8_t>(v) };
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return false;
-}
-
 bool IOAudioHDAController::isDigitalMic(const hda::Widget *pin) const {
     return pin && pin->type == hda::kWidgetPin &&
            hda::pinDevice(pin->config) == hda::kPinDeviceMicIn &&
@@ -1260,48 +1400,48 @@ uint32_t IOAudioHDAController::boostStep(uint32_t caps, uint32_t maxQuarterDb) {
     return best;
 }
 
-void IOAudioHDAController::setupInput() {
-    uint16_t format = streamFormatFor(true, 0);
-    const hda::Codec *codec = findCodec(inputPath.codec);
+void IOAudioHDAController::setupInput(int group) {
+    if (group < 0 || group >= hda::kMaxInputs || !inputPathValid[group]) return;
+    const hda::InputPath &path = inputPaths[group];
+    uint16_t format = streamFormatFor(true, group);
+    const hda::Codec *codec = findCodec(path.codec);
     if (!codec) return;
-    const hda::Widget *adc = findWidget(codec, inputPath.adc);
-    const hda::Widget *via = inputPath.via ? findWidget(codec, inputPath.via) : nullptr;
-    const hda::Widget *pin = findWidget(codec, inputPath.pin);
+    const hda::Widget *adc = findWidget(codec, path.adc);
+    const hda::Widget *via = path.via ? findWidget(codec, path.via) : nullptr;
+    const hda::Widget *pin = findWidget(codec, path.pin);
     if (!adc || !pin) return;
 
     setPowerD0(codec, adc);
     setPowerD0(codec, via);
     setPowerD0(codec, pin);
 
-    // Converter format; the stream tag is attached only while the input engine runs.
     sendVerb16(codec->address, adc->node, hda::kVerbSetConverterFormat, format);
     sendVerb(codec->address, adc->node, hda::kVerbSetStreamChannel, 0, nullptr);
     if (adc->numConnections > 1) {
-        sendVerb(codec->address, adc->node, hda::kVerbSetConnectSelect, inputPath.adcConnection, nullptr);
+        sendVerb(codec->address, adc->node, hda::kVerbSetConnectSelect, path.adcConnection, nullptr);
     }
 
     if (via) {
         if (via->type == hda::kWidgetSelector) {
-            sendVerb(codec->address, via->node, hda::kVerbSetConnectSelect, inputPath.viaConnection, nullptr);
+            sendVerb(codec->address, via->node, hda::kVerbSetConnectSelect, path.viaConnection, nullptr);
         } else if (via->caps & hda::kWidgetCapsInAmp) {
             uint32_t gain = ampOffset(codec, via, false);
-            sendVerb16(codec->address, via->node, hda::kVerbSetAmpGainMute,
-                       hda::kAmpInput | hda::kAmpLeft | hda::kAmpRight |
-                       (static_cast<uint32_t>(inputPath.viaConnection) << 8) | gain);
+            for (uint32_t v = 0; v < via->numConnections; v++) {
+                uint32_t val = (v == path.viaConnection) ? gain : 0x80u;
+                sendVerb16(codec->address, via->node, hda::kVerbSetAmpGainMute,
+                           hda::kAmpInput | hda::kAmpLeft | hda::kAmpRight | (v << 8) | val);
+            }
         }
     }
 
-    // Pin: input enable, 80% bias voltage when the pin offers it (electret microphones).
     uint32_t control = hda::kPinControlIn;
     if (pin->pinCaps & hda::kPinCapsVRef80) control |= hda::kPinControlVRef80;
     sendVerb(codec->address, pin->node, hda::kVerbSetPinControl, control, nullptr);
 
-    // Input volume: the first amp from the ADC side (via output amp, ADC input amp,
-    // pin input amp). Other amps on the path are unmuted at 0 dB.
     struct Candidate { const hda::Widget *widget; bool inputAmp; uint8_t index; };
     const Candidate candidates[3] = {
         { via, false, 0 },
-        { adc, true, inputPath.adcConnection },
+        { adc, true, path.adcConnection },
         { pin, true, 0 },
     };
     for (const Candidate &candidate : candidates) {
@@ -1316,58 +1456,57 @@ void IOAudioHDAController::setupInput() {
         uint32_t offset = caps & 0x7F;
         uint32_t steps = (caps >> 8) & 0x7F;
 
-        if (!hasInputVolume && steps) {
-            hasInputVolume = true;
-            inputVolumeNode = { codec->address, w->node, candidate.inputAmp, candidate.index };
-            inputSteps = steps;
-            inputStepSize = (caps >> 16) & 0x7F;
-            inputOffset = offset;
-            publishVolume("IOAudioHDAInputVolume", codec->address, w->node, caps);
+        if (!hasInputVolume[group] && steps) {
+            hasInputVolume[group] = true;
+            inputVolumeNode[group] = { codec->address, w->node, candidate.inputAmp, candidate.index };
+            inputSteps[group] = steps;
+            inputStepSize[group] = (caps >> 16) & 0x7F;
+            inputOffset[group] = offset;
+            publishVolume(group == hda::kInputExternal ? "IOAudioHDAExternalMicVolume" : "IOAudioHDAInputVolume",
+                          codec->address, w->node, caps);
         }
         uint32_t gainStep = offset;
-        bool isVolumeAmp = inputVolumeNode.node == w->node && inputVolumeNode.inputAmp == candidate.inputAmp;
-        if (w == pin && candidate.inputAmp && !isVolumeAmp && steps > offset && isDigitalMic(pin)) {
-            // A digital microphone is much quieter than an analog one at 0 dB: raise the pin's boost
-            // amp (Linux calls it "Internal Mic Boost") up to +30 dB. The input slider stays on the ADC.
-            gainStep = boostStep(caps, 30 * 4);
-            uint32_t quarterDb = ((caps >> 16) & 0x7F) + 1;
-            char text[96];
-            snprintf(text, sizeof(text), "codec %u Pin 0x%02x: +%u dB (step %u of %u)", codec->address, w->node,
-                     (gainStep - offset) * quarterDb / 4, gainStep, steps);
-            setProperty("IOAudioHDAMicBoost", text);
-            LOG("IOAudioHDAMicBoost %s", text);
+        bool isVolumeAmp = hasInputVolume[group] &&
+                           inputVolumeNode[group].node == w->node &&
+                           inputVolumeNode[group].inputAmp == candidate.inputAmp;
+        if (w == pin && candidate.inputAmp && !isVolumeAmp && steps > offset) {
+            if (isDigitalMic(pin)) {
+                gainStep = boostStep(caps, 30 * 4);
+                uint32_t quarterDb = ((caps >> 16) & 0x7F) + 1;
+                char text[96];
+                snprintf(text, sizeof(text), "codec %u Pin 0x%02x: +%u dB (step %u of %u)", codec->address, w->node,
+                         (gainStep - offset) * quarterDb / 4, gainStep, steps);
+                setProperty("IOAudioHDAMicBoost", text);
+                LOG("IOAudioHDAMicBoost %s", text);
+            } else if (group == hda::kInputExternal) {
+                gainStep = boostStep(caps, 20 * 4);
+                uint32_t quarterDb = ((caps >> 16) & 0x7F) + 1;
+                char text[96];
+                snprintf(text, sizeof(text), "codec %u Pin 0x%02x: +%u dB (step %u of %u)", codec->address, w->node,
+                         (gainStep - offset) * quarterDb / 4, gainStep, steps);
+                setProperty("IOAudioHDAExternalMicBoost", text);
+                LOG("IOAudioHDAExternalMicBoost %s", text);
+            }
         }
         sendVerb16(codec->address, w->node, hda::kVerbSetAmpGainMute,
                    (candidate.inputAmp ? hda::kAmpInput : hda::kAmpOutput) | hda::kAmpLeft | hda::kAmpRight |
                    (static_cast<uint32_t>(candidate.index) << 8) | gainStep);
     }
 
-    LOG("input ready: codec %u Pin 0x%02x -> ADC 0x%02x", inputPath.codec, inputPath.pin, inputPath.adc);
+    LOG("input[%d] ready: codec %u Pin 0x%02x -> ADC 0x%02x", group, path.codec, path.pin, path.adc);
 }
 
 // MARK: - Jack detection
 
 void IOAudioHDAController::setupMicJack() {
-    // A microphone jack can be switched in when it reaches the same ADC as the built-in
-    // microphone, either through the same selector or as another input of the ADC itself
-    // (Conexant codecs): switching is then one Connection Select.
-    if (!inputPathValid) return;
-    const hda::Codec *codec = findCodec(inputPath.codec);
+    if (!micSwitch || !inputPathValid[0]) return;
+    const hda::Codec *codec = findCodec(micJackPath.codec);
     if (!codec) return;
-    const hda::Widget *builtIn = findWidget(codec, inputPath.pin);
-    if (!builtIn || hda::pinConnectivity(builtIn->config) == hda::kPinConnectivityJack) return;
+    const hda::Widget *adc = findWidget(codec, micJackPath.adc);
+    const hda::Widget *pin = findWidget(codec, micJackPath.pin);
+    if (!adc || !pin) return;
+    bool adcSwitch = !micJackPath.via && adc->numConnections > 1;
 
-    hda::InputPath jack {};
-    if (!findInputPath(codec, 1, &jack)) return;
-    if (jack.adc != inputPath.adc || jack.via != inputPath.via) return;
-    const hda::Widget *adc = findWidget(codec, jack.adc);
-    const hda::Widget *via = jack.via ? findWidget(codec, jack.via) : nullptr;
-    const hda::Widget *pin = findWidget(codec, jack.pin);
-    bool selectorSwitch = via && via->type == hda::kWidgetSelector;
-    bool adcSwitch = !jack.via && adc && adc->numConnections > 1;
-    if (!(selectorSwitch || adcSwitch) || !pin || !(pin->pinCaps & hda::kPinCapsPresence)) return;
-
-    // Prepare the jack pin now (input, bias voltage, boost amp at 0 dB); only the selector changes later.
     setPowerD0(codec, pin);
     uint32_t control = hda::kPinControlIn;
     if (pin->pinCaps & hda::kPinCapsVRef80) control |= hda::kPinControlVRef80;
@@ -1376,25 +1515,36 @@ void IOAudioHDAController::setupMicJack() {
         sendVerb16(codec->address, pin->node, hda::kVerbSetAmpGainMute,
                    hda::kAmpInput | hda::kAmpLeft | hda::kAmpRight | ampOffset(codec, pin, false));
     }
-    // The ADC has one input amp per connection: the jack's one starts unmuted at 0 dB too.
     if (adcSwitch && (adc->caps & hda::kWidgetCapsInAmp)) {
         sendVerb16(codec->address, adc->node, hda::kVerbSetAmpGainMute,
                    hda::kAmpInput | hda::kAmpLeft | hda::kAmpRight |
-                   (static_cast<uint32_t>(jack.adcConnection) << 8) | ampOffset(codec, adc, false));
+                   (static_cast<uint32_t>(micJackPath.adcConnection) << 8) | ampOffset(codec, adc, false));
     }
 
-    micJackPath = jack;
-    micSwitch = true;
-
     char text[96];
-    if (jack.via) {
+    if (micJackPath.via) {
         snprintf(text, sizeof(text), "codec %u: Pin 0x%02x -> 0x%02x -> ADC 0x%02x",
-                 jack.codec, jack.pin, jack.via, jack.adc);
+                 micJackPath.codec, micJackPath.pin, micJackPath.via, micJackPath.adc);
     } else {
-        snprintf(text, sizeof(text), "codec %u: Pin 0x%02x -> ADC 0x%02x", jack.codec, jack.pin, jack.adc);
+        snprintf(text, sizeof(text), "codec %u: Pin 0x%02x -> ADC 0x%02x",
+                 micJackPath.codec, micJackPath.pin, micJackPath.adc);
     }
     setProperty("IOAudioHDAMicJackPath", text);
     LOG("IOAudioHDAMicJackPath %s", text);
+}
+
+void IOAudioHDAController::applyRealtekHeadsetCoef(uint32_t codecAddress, bool enable) {
+    const hda::Codec *codec = findCodec(codecAddress);
+    if (!codec || (codec->vendorID >> 16) != 0x10ec || !findWidget(codec, 0x20)) return;
+    sendVerb16(codecAddress, 0x20, hda::kVerbSetCoefIndex, 0x0045);
+    uint32_t cur = 0;
+    if (!sendVerb(codecAddress, 0x20, 0xC00, 0, &cur)) return;
+    uint32_t mask = 0xF800u;
+    uint32_t val  = enable ? 0xD000u : 0xC000u;
+    uint16_t next = static_cast<uint16_t>((cur & ~mask) | (val & mask));
+    sendVerb16(codecAddress, 0x20, hda::kVerbSetCoefIndex, 0x0045);
+    sendVerb16(codecAddress, 0x20, hda::kVerbSetProcCoef, next);
+    LOG("Realtek COEF 0x45 updated: 0x%04x -> 0x%04x (CTIA=%d)", static_cast<unsigned>(cur & 0xFFFF), next, enable ? 1 : 0);
 }
 
 // MARK: - Jack presence and routing
@@ -1436,16 +1586,30 @@ int IOAudioHDAController::autoOutput() const {
 
 void IOAudioHDAController::setOutputPin(int index, bool on) {
     const hda::OutputPath &path = outputPaths[index];
-    uint32_t control = on ? (hda::kPinControlOut | (index == 1 ? hda::kPinControlHP : 0)) : 0;
-    sendVerb(path.codec, path.pin, hda::kVerbSetPinControl, control, nullptr);
-
-    // The internal speaker amplifier (EAPD, often a class-D amp inside the codec) is powered
-    // only while the speakers play: left on behind headphones, it adds noise to their output.
-    if (index != 0) return;
     const hda::Codec *codec = findCodec(path.codec);
     const hda::Widget *pin = codec ? findWidget(codec, path.pin) : nullptr;
-    if (pin && (pin->pinCaps & hda::kPinCapsEAPD)) {
-        sendVerb(path.codec, path.pin, hda::kVerbSetEAPD, on ? hda::kEAPDEnable : 0, nullptr);
+    const int grp = groupOf(index);
+    const bool pinIsVolume = (grp >= 0 && grp < hda::kMaxOutputs && numVolumeNodes[grp] > 0 &&
+                              volumeNodes[grp][0].codec == path.codec && volumeNodes[grp][0].node == path.pin);
+    const bool hasPinMute = pin && (pin->caps & hda::kWidgetCapsOutAmp) && !pinIsVolume;
+    const bool hasSpeakerEAPD = (index == 0) && pin && (pin->pinCaps & hda::kPinCapsEAPD);
+    uint32_t control = on ? (hda::kPinControlOut | (index == 1 ? hda::kPinControlHP : 0)) : 0;
+
+    if (!on) {
+        if (hasPinMute) {
+            sendVerb16(path.codec, path.pin, hda::kVerbSetAmpGainMute,
+                       hda::kAmpOutput | hda::kAmpLeft | hda::kAmpRight | 0x80u);
+            IOSleep(2);
+        }
+        sendVerb(path.codec, path.pin, hda::kVerbSetPinControl, 0, nullptr);
+        if (hasSpeakerEAPD) sendVerb(path.codec, path.pin, hda::kVerbSetEAPD, 0, nullptr);
+    } else {
+        if (hasSpeakerEAPD) {
+            sendVerb(path.codec, path.pin, hda::kVerbSetEAPD, hda::kEAPDEnable, nullptr);
+            IOSleep(5);
+        }
+        sendVerb(path.codec, path.pin, hda::kVerbSetPinControl, control, nullptr);
+        if (hasPinMute) unmuteOutputAmp(codec, pin);
     }
 }
 
@@ -1456,7 +1620,10 @@ void IOAudioHDAController::disableUnusedPins() {
     for (uint32_t c = 0; c < numCodecs; c++) {
         const hda::Codec *codec = codecs[c];
         if (!codec) continue;
-        bool usedCodec = (inputPathValid && inputPath.codec == codec->address);
+        bool usedCodec = false;
+        for (int g = 0; g < hda::kMaxInputs; g++) {
+            if (inputPathValid[g] && inputPaths[g].codec == codec->address) usedCodec = true;
+        }
         for (int i = 0; i < hda::kMaxOutputs; i++) {
             if (outputPathValid[i] && outputPaths[i].codec == codec->address) usedCodec = true;
         }
@@ -1469,7 +1636,9 @@ void IOAudioHDAController::disableUnusedPins() {
             for (int i = 0; i < hda::kMaxOutputs && !used; i++) {
                 used = outputPathValid[i] && outputPaths[i].codec == codec->address && outputPaths[i].pin == pin.node;
             }
-            if (inputPathValid && inputPath.codec == codec->address && inputPath.pin == pin.node) used = true;
+            for (int g = 0; g < hda::kMaxInputs && !used; g++) {
+                used = inputPathValid[g] && inputPaths[g].codec == codec->address && inputPaths[g].pin == pin.node;
+            }
             for (int k = 0; k < numMirrors && !used; k++) {
                 used = mirrorPaths[k].codec == codec->address && mirrorPaths[k].pin == pin.node;
             }
@@ -1519,16 +1688,15 @@ void IOAudioHDAController::applySplitRoute() {
 
 void IOAudioHDAController::applyInputRoute(bool jack) {
     if (!micSwitch) return;
-    const hda::InputPath &path = jack ? micJackPath : inputPath;
+    const hda::InputPath &path = jack ? micJackPath : inputPaths[0];
     if (path.via) {
         sendVerb(path.codec, path.via, hda::kVerbSetConnectSelect, path.viaConnection, nullptr);
     } else {
         sendVerb(path.codec, path.adc, hda::kVerbSetConnectSelect, path.adcConnection, nullptr);
-        // The input level is the ADC input amp of the selected connection: follow it.
-        if (hasInputVolume && inputVolumeNode.inputAmp && inputVolumeNode.node == path.adc &&
-            inputVolumeNode.index != path.adcConnection) {
-            inputVolumeNode.index = path.adcConnection;
-            if (inputEngine) inputEngine->restoreLevels();
+        if (hasInputVolume[0] && inputVolumeNode[0].inputAmp && inputVolumeNode[0].node == path.adc &&
+            inputVolumeNode[0].index != path.adcConnection) {
+            inputVolumeNode[0].index = path.adcConnection;
+            if (inputEngines[0]) inputEngines[0]->restoreLevels();
         }
     }
     micJackActive = jack;
@@ -1538,13 +1706,13 @@ void IOAudioHDAController::applyInputRoute(bool jack) {
 uint32_t IOAudioHDAController::dataSources(bool input, SInt32 *values, const char **names, uint32_t max) const {
     uint32_t count = 0;
     if (input) {
+        if (splitInputs) return 0;
         if (micSwitch && max >= 2) {
             values[0] = kIOAudioSelectorControlSelectionValueInternalMicrophone; names[0] = lang().internalMic;
             values[1] = kIOAudioSelectorControlSelectionValueExternalMicrophone; names[1] = lang().externalMic;
             return 2;
         }
-        // One input only: a single source that names it (Sound settings show this name).
-        if (!inputPathValid || max < 1) return 0;
+        if (!inputPathValid[0] || max < 1) return 0;
         values[0] = inputSourceValue(&names[0]);
         return 1;
     }
@@ -1569,6 +1737,18 @@ bool IOAudioHDAController::outputSource(int group, SInt32 *value, const char **n
     return true;
 }
 
+bool IOAudioHDAController::inputSource(int group, SInt32 *value, const char **name) const {
+    if (!splitInputs || group < 0 || group >= hda::kMaxInputs || !inputPathValid[group]) return false;
+    if (group == hda::kInputExternal) {
+        *value = kIOAudioSelectorControlSelectionValueExternalMicrophone;
+        *name = lang().externalMic;
+    } else {
+        *value = kIOAudioSelectorControlSelectionValueInternalMicrophone;
+        *name = lang().internalMic;
+    }
+    return true;
+}
+
 UInt32 IOAudioHDAController::outputTerminalType(int group) const {
     if (!splitOutputs || group < 0 || group >= hda::kMaxOutputs || !outputPathValid[group]) return 0;
     switch (outputKind[group]) {
@@ -1580,9 +1760,14 @@ UInt32 IOAudioHDAController::outputTerminalType(int group) const {
     }
 }
 
+UInt32 IOAudioHDAController::inputTerminalType(int group) const {
+    if (group < 0 || group >= hda::kMaxInputs || !inputPathValid[group]) return 0;
+    return INPUT_MICROPHONE;
+}
+
 SInt32 IOAudioHDAController::inputSourceValue(const char **name) const {
-    const hda::Codec *codec = findCodec(inputPath.codec);
-    const hda::Widget *pin = codec ? findWidget(codec, inputPath.pin) : nullptr;
+    const hda::Codec *codec = findCodec(inputPaths[0].codec);
+    const hda::Widget *pin = codec ? findWidget(codec, inputPaths[0].pin) : nullptr;
     if (pin && hda::pinDevice(pin->config) == hda::kPinDeviceLineIn) {
         *name = lang().lineIn;
         return kIOAudioSelectorControlSelectionValueLine;
@@ -1625,7 +1810,8 @@ void IOAudioHDAController::selectDataSource(bool input, SInt32 value) {
 void IOAudioHDAController::startJackDetection() {
     bool headphones = outputPathValid[1] && outputPresence[1];
     bool lineOut = outputPathValid[2] && outputPresence[2];
-    if (!headphones && !lineOut && !micSwitch) return;
+    bool extMic = splitInputs && inputPathValid[1] && hotplugExternalMic;
+    if (!headphones && !lineOut && !micSwitch && !extMic) return;
     jackTimer = IOTimerEventSource::timerEventSource(this, jackTimerFired);
     if (!jackTimer || getWorkLoop()->addEventSource(jackTimer) != kIOReturnSuccess) {
         LOG("cannot create the jack timer");
@@ -1634,11 +1820,13 @@ void IOAudioHDAController::startJackDetection() {
     }
     pollJacks();                        // apply the initial state right away
     syncHeadphoneDevice();
+    syncExternalMicDevice();
     jackTimer->setTimeoutMS(250);
-    char watched[64] = "";
+    char watched[96] = "";
     if (headphones) strlcat(watched, "headphones", sizeof(watched));
     if (lineOut) strlcat(watched, watched[0] ? " + line out" : "line out", sizeof(watched));
     if (micSwitch) strlcat(watched, watched[0] ? " + microphone" : "microphone", sizeof(watched));
+    if (extMic) strlcat(watched, watched[0] ? " + external mic" : "external mic", sizeof(watched));
     setProperty("IOAudioHDAJackDetection", watched);
 }
 
@@ -1647,6 +1835,7 @@ void IOAudioHDAController::jackTimerFired(OSObject *owner, IOTimerEventSource *s
     if (!self) return;
     self->pollJacks();
     self->syncHeadphoneDevice();
+    self->syncExternalMicDevice();
     sender->setTimeoutMS(250);
 }
 
@@ -1684,6 +1873,37 @@ void IOAudioHDAController::syncHeadphoneDevice() {
     }
 }
 
+void IOAudioHDAController::syncExternalMicDevice() {
+    if (!splitInputs || !hotplugExternalMic || !inputPathValid[1]) return;
+    bool wanted = externalMicPlugged;
+    IOAudioHDAEngine *extMic = inputEngines[1];
+
+    if (wanted && !extMic) {
+        extMic = new IOAudioHDAEngine;
+        if (!extMic || !extMic->initWithController(this, true, 1) ||
+            activateAudioEngine(extMic) != kIOReturnSuccess) {
+            LOG("cannot create the External Microphone device");
+            OSSafeReleaseNULL(extMic);
+            hotplugExternalMic = false;
+            return;
+        }
+        inputEngines[1] = extMic;
+        setProperty("IOAudioHDAExternalMicDevice", true);
+        LOG("headset/mic plugged in: External Microphone device added");
+    } else if (!wanted && extMic) {
+        inputEngines[1] = nullptr;
+        extMic->stopAudioEngine();
+        if (audioEngines) {
+            unsigned int index = audioEngines->getNextIndexOfObject(extMic, 0);
+            if (index != static_cast<unsigned int>(-1)) audioEngines->removeObject(index);
+        }
+        extMic->terminate();
+        extMic->release();
+        setProperty("IOAudioHDAExternalMicDevice", false);
+        LOG("headset/mic unplugged: External Microphone device removed");
+    }
+}
+
 void IOAudioHDAController::pollJacks() {
     bool changed = !jackStateKnown;
     for (int i = 1; i <= 2; i++) {               // headphones, line out
@@ -1711,7 +1931,17 @@ void IOAudioHDAController::pollJacks() {
         if (!jackStateKnown || plugged != micPlugged) {
             micPlugged = plugged;
             applyInputRoute(plugged);
-            if (inputEngine) inputEngine->notifyDataSource(currentDataSource(true));
+            if (inputEngines[0]) inputEngines[0]->notifyDataSource(currentDataSource(true));
+        }
+    }
+
+    if (splitInputs && inputPathValid[1] && hotplugExternalMic) {
+        bool plugged = externalMicFollowsHeadphones
+            ? outputPlugged[1]
+            : readPresence(inputPaths[1].codec, inputPaths[1].pin, !jackStateKnown);
+        if (!jackStateKnown || plugged != externalMicPlugged) {
+            externalMicPlugged = plugged;
+            if (ctiaCoefEnabled) applyRealtekHeadsetCoef(inputPaths[1].codec, plugged);
         }
     }
     jackStateKnown = true;
@@ -1725,9 +1955,13 @@ IOReturn IOAudioHDAController::performPowerStateChange(IOAudioDevicePowerState o
     IOReturn result = super::performPowerStateChange(oldPowerState, newPowerState, microsecondsUntilComplete);
 
     if (newPowerState == kIOAudioDeviceSleep) {
-        // The engines are already paused by IOAudioFamily; stop polling a controller about to lose power.
+        // The engines are already paused by IOAudioFamily; stop polling, DPIB, and mask IRQs.
         if (jackTimer) jackTimer->cancelTimeout();
         if (displayTimer) displayTimer->cancelTimeout();
+        disablePositionBuffer();
+        if (registers) write32(hda::kRegINTCTL, 0);
+        activeStreamIrqMask = 0;
+        streamIrqPendingMask = 0;
         quietOutputs();
         LOG("going to sleep");
     } else if (oldPowerState == kIOAudioDeviceSleep) {
@@ -1784,16 +2018,17 @@ void IOAudioHDAController::restoreAfterWake() {
         setState("wake-reset-failed");
         return;
     }
+    enablePositionBuffer();
 
     // Same codec setup as at start; the widget graph and paths found at start are reused.
     setupOutputs();
     for (int i = 0; i < hda::kMaxOutputs; i++) dacUser[i] = -1;   // the engines re-attach when they resume
     if (splitOutputs) applySplitRoute();
     else              applyOutputRoute(activeOutput);
-    if (inputEngine) {
-        setupInput();
-        setupMicJack();
+    for (int g = 0; g < hda::kMaxInputs; g++) {
+        if (inputPathValid[g] && (g == 0 || splitInputs)) setupInput(g);
     }
+    if (micSwitch) setupMicJack();
     disableUnusedPins();
 
     // Levels chosen by the user, then the jack routing (re-read from scratch).
@@ -1802,7 +2037,9 @@ void IOAudioHDAController::restoreAfterWake() {
     } else {
         engine->restoreLevels();
     }
-    if (inputEngine) inputEngine->restoreLevels();
+    for (int g = 0; g < hda::kMaxInputs; g++) {
+        if (inputEngines[g]) inputEngines[g]->restoreLevels();
+    }
     jackStateKnown = false;
     if (jackTimer) {
         pollJacks();
@@ -1814,8 +2051,203 @@ void IOAudioHDAController::restoreAfterWake() {
         displayTimer->setTimeoutMS(1000);
     }
 
-    setState(inputEngine ? "engine-active-in-out" : "engine-active");
+    bool anyInput = inputEngines[0] != nullptr || inputEngines[1] != nullptr;
+    setState(anyInput ? "engine-active-in-out" : "engine-active");
     LOG("wake: restored");
+}
+
+// MARK: - DMA Position Buffer (DPIB), Converter Latency & MSI/IOC Interrupts
+
+void IOAudioHDAController::setupPositionBuffer() {
+    posBuffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4096, 0x00000000FFFFF000ULL);
+    if (!posBuffer) return;
+    bzero(posBuffer->getBytesNoCopy(), 4096);
+
+    posCommand = IODMACommand::withSpecification(kIODMACommandOutputHost64, 32, 0, IODMACommand::kMapped, 0, 1);
+    if (!posCommand || posCommand->setMemoryDescriptor(posBuffer) != kIOReturnSuccess) {
+        releasePositionBuffer();
+        return;
+    }
+    IODMACommand::Segment64 seg {};
+    UInt64 off = 0;
+    UInt32 numSeg = 1;
+    if (posCommand->gen64IOVMSegments(&off, &seg, &numSeg) != kIOReturnSuccess || numSeg != 1 || seg.fLength < 4096) {
+        releasePositionBuffer();
+        return;
+    }
+    posBusAddress = seg.fIOVMAddr;
+    posEntries = reinterpret_cast<volatile uint32_t *>(posBuffer->getBytesNoCopy());
+    enablePositionBuffer();
+}
+
+void IOAudioHDAController::enablePositionBuffer() {
+    if (!registers || !posBusAddress || !posEntries) return;
+    bzero(const_cast<uint32_t *>(posEntries), 4096);
+    write32(hda::kRegDPUBASE, static_cast<uint32_t>(posBusAddress >> 32));
+    write32(hda::kRegDPLBASE, (static_cast<uint32_t>(posBusAddress) & ~0x7Fu) | hda::kDPLBASEEnable);
+    dpibEnabled = true;
+}
+
+void IOAudioHDAController::disablePositionBuffer() {
+    dpibEnabled = false;
+    if (registers) {
+        write32(hda::kRegDPLBASE, 0);
+        write32(hda::kRegDPUBASE, 0);
+    }
+}
+
+void IOAudioHDAController::releasePositionBuffer() {
+    disablePositionBuffer();
+    if (posCommand) {
+        posCommand->clearMemoryDescriptor();
+        OSSafeReleaseNULL(posCommand);
+    }
+    OSSafeReleaseNULL(posBuffer);
+    posBusAddress = 0;
+    posEntries = nullptr;
+}
+
+uint32_t IOAudioHDAController::readStreamPosition(uint32_t sdIndex) const {
+    if (dpibEnabled && posEntries && sdIndex < kMaxStreams) {
+        uint32_t dpib = OSSwapLittleToHostInt32(posEntries[sdIndex * 2u]);
+        if (dpib != 0) return dpib;
+    }
+    uint32_t sd = hda::kRegSDBase + sdIndex * hda::kSDSize;
+    return read32(sd + hda::kSDLPIB);
+}
+
+uint32_t IOAudioHDAController::getConverterDelayFrames(bool input, int group) const {
+    const hda::Codec *codec = nullptr;
+    const hda::Widget *conv = nullptr;
+    if (input) {
+        if (group >= 0 && group < hda::kMaxInputs && inputPathValid[group]) {
+            codec = findCodec(inputPaths[group].codec);
+            conv = codec ? findWidget(codec, inputPaths[group].adc) : nullptr;
+        }
+    } else if (group >= 0 && group < hda::kMaxOutputs && outputPathValid[group]) {
+        codec = findCodec(outputPaths[group].codec);
+        conv = codec ? findWidget(codec, outputPaths[group].dac) : nullptr;
+    }
+    return conv ? ((conv->caps >> 16) & 0xFu) : 0u;
+}
+
+void IOAudioHDAController::setupInterrupts() {
+    char dummy[8];
+    if (PE_parse_boot_argn("-iahdapolling", dummy, sizeof(dummy))) {
+        setProperty("IOAudioHDAInterrupts", "Timer (5 ms, forced by -iahdapolling)");
+        LOG("hardware interrupts disabled by -iahdapolling, using 5 ms timer");
+        return;
+    }
+
+    int msiIndex = -1;
+    int legacyIndex = -1;
+    for (int index = 0; index < 8; index++) {
+        int type = 0;
+        if (pciDevice->getInterruptType(index, &type) != kIOReturnSuccess) break;
+        if (type & kIOInterruptTypePCIMessaged) {
+            if (msiIndex < 0) msiIndex = index;
+        } else {
+            if (legacyIndex < 0) legacyIndex = index;
+        }
+    }
+
+    int chosen = (msiIndex >= 0) ? msiIndex : legacyIndex;
+    if (chosen < 0) {
+        setProperty("IOAudioHDAInterrupts", "Timer (5 ms, no PCI IRQ)");
+        return;
+    }
+
+    interruptSource = IOFilterInterruptEventSource::filterInterruptEventSource(
+        this, interruptOccurred, interruptFilter, pciDevice, chosen);
+    if (!interruptSource || !getWorkLoop() || getWorkLoop()->addEventSource(interruptSource) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(interruptSource);
+        setProperty("IOAudioHDAInterrupts", "Timer (5 ms, IRQ registration failed)");
+        return;
+    }
+
+    interruptSource->enable();
+    const bool isMSI = (chosen == msiIndex);
+    setProperty("IOAudioHDAInterrupts", isMSI ? "MSI (IOC)" : "IRQ (IOC)");
+    LOG("hardware DMA interrupts ready (%s, source %d)", isMSI ? "MSI" : "legacy IRQ", chosen);
+}
+
+void IOAudioHDAController::attachStreamInterrupt(uint32_t sdIndex, IOAudioHDAEngine *eng) {
+    if (!interruptSource || !registers || sdIndex >= totalStreams || sdIndex >= kMaxStreams) return;
+    streamEngines[sdIndex] = eng;
+    uint32_t bit = 1u << sdIndex;
+    OSBitAndAtomic(~bit, &streamIrqPendingMask);
+    OSBitOrAtomic(bit, &activeStreamIrqMask);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    write32(hda::kRegINTCTL, hda::kINTCTLGlobal | activeStreamIrqMask);
+}
+
+void IOAudioHDAController::detachStreamInterrupt(uint32_t sdIndex, IOAudioHDAEngine *eng) {
+    if (sdIndex >= kMaxStreams) return;
+    uint32_t bit = 1u << sdIndex;
+    OSBitAndAtomic(~bit, &activeStreamIrqMask);
+    OSBitAndAtomic(~bit, &streamIrqPendingMask);
+    if (streamEngines[sdIndex] == eng) streamEngines[sdIndex] = nullptr;
+    if (registers) {
+        uint32_t mask = activeStreamIrqMask;
+        write32(hda::kRegINTCTL, mask ? (hda::kINTCTLGlobal | mask) : 0u);
+    }
+}
+
+bool IOAudioHDAController::interruptFilter(OSObject *owner, IOFilterInterruptEventSource *sender) {
+    IOAudioHDAController *self = static_cast<IOAudioHDAController *>(owner);
+    if (!self || !self->registers) return false;
+
+    uint64_t now = 0;
+    clock_get_uptime(&now);
+
+    uint32_t intsts = self->read32(hda::kRegINTSTS);
+    if (!(intsts & hda::kINTSTSGlobal)) return false;
+
+    uint32_t sis = intsts & hda::kINTSTSStreamMask & self->activeStreamIrqMask;
+    if (!sis) return false;
+
+    bool wakeWorkLoop = false;
+    uint32_t limit = self->totalStreams;
+    for (uint32_t s = 0; s < limit && sis; s++) {
+        uint32_t bit = 1u << s;
+        if (!(sis & bit)) continue;
+        sis &= ~bit;
+
+        uint32_t sd = hda::kRegSDBase + s * hda::kSDSize;
+        uint8_t sts = self->read8(sd + hda::kSDSTS);
+        if (sts & hda::kSDSTSBCIS) {
+            self->write8(sd + hda::kSDSTS, hda::kSDSTSBCIS);
+            uint32_t lpib = self->readStreamPosition(s);
+            self->streamIrqRawNow[s] = now;
+            self->streamIrqRawLpib[s] = lpib;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            OSBitOrAtomic(bit, &self->streamIrqPendingMask);
+            wakeWorkLoop = true;
+        }
+    }
+    return wakeWorkLoop;
+}
+
+void IOAudioHDAController::interruptOccurred(OSObject *owner, IOInterruptEventSource *sender, int count) {
+    IOAudioHDAController *self = OSDynamicCast(IOAudioHDAController, owner);
+    if (!self) return;
+
+    uint32_t pending = self->streamIrqPendingMask;
+    while (pending) {
+        for (uint32_t s = 0; s < self->totalStreams && pending; s++) {
+            uint32_t bit = 1u << s;
+            if (!(pending & bit)) continue;
+            pending &= ~bit;
+            OSBitAndAtomic(~bit, &self->streamIrqPendingMask);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            uint64_t now = self->streamIrqRawNow[s];
+            uint32_t lpib = self->streamIrqRawLpib[s];
+            IOAudioHDAEngine *eng = self->streamEngines[s];
+            if (eng) eng->handleInterruptWrap(now, lpib);
+        }
+        pending = self->streamIrqPendingMask;
+    }
 }
 
 // MARK: - macOS IOAudioFamily graft

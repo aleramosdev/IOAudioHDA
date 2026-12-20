@@ -22,13 +22,20 @@ constexpr uint32_t kRegVMAJ     = 0x03; // 8-bit major version
 constexpr uint32_t kRegGCTL     = 0x08; // 32-bit global control
 constexpr uint32_t kRegSTATESTS = 0x0E; // 16-bit codec state change status
 constexpr uint32_t kRegINTCTL   = 0x20; // 32-bit interrupt control
+constexpr uint32_t kRegINTSTS   = 0x24; // 32-bit interrupt status
 constexpr uint32_t kRegCORBCTL  = 0x4C; // 8-bit CORB control
 constexpr uint32_t kRegRIRBCTL  = 0x5C; // 8-bit RIRB control
 constexpr uint32_t kRegICOI     = 0x60; // 32-bit immediate command output
 constexpr uint32_t kRegICII     = 0x64; // 32-bit immediate response input
 constexpr uint32_t kRegICIS     = 0x68; // 16-bit immediate command status
+constexpr uint32_t kRegDPLBASE  = 0x70; // 32-bit DMA position lower base address (bit 0 = enable)
+constexpr uint32_t kRegDPUBASE  = 0x74; // 32-bit DMA position upper base address
 
-constexpr uint32_t kGCTLReset      = 1u << 0; // CRST: 0 = in reset
+constexpr uint32_t kGCTLReset        = 1u << 0; // CRST: 0 = in reset
+constexpr uint32_t kINTCTLGlobal     = 1u << 31; // GIE
+constexpr uint32_t kINTSTSGlobal     = 1u << 31; // GIS
+constexpr uint32_t kINTSTSStreamMask = 0x3FFFFFFFu;
+constexpr uint32_t kDPLBASEEnable    = 1u << 0;
 constexpr uint8_t  kCORBCTLRun     = 1u << 1;
 constexpr uint8_t  kRIRBCTLDMARun  = 1u << 1;
 constexpr uint16_t kICISBusy       = 1u << 0; // ICB
@@ -44,12 +51,15 @@ constexpr uint32_t kSDSTS          = 0x03;  // 8-bit status (write 1 to clear)
 constexpr uint32_t kSDLPIB         = 0x04;  // 32-bit link position in buffer
 constexpr uint32_t kSDCBL          = 0x08;  // 32-bit cyclic buffer length
 constexpr uint32_t kSDLVI          = 0x0C;  // 16-bit last valid index
+constexpr uint32_t kSDFIFOS        = 0x10;  // 16-bit FIFO size in bytes
 constexpr uint32_t kSDFMT          = 0x12;  // 16-bit stream format
 constexpr uint32_t kSDBDPL         = 0x18;  // 32-bit BDL address low
 constexpr uint32_t kSDBDPU         = 0x1C;  // 32-bit BDL address high
 
 constexpr uint8_t  kSDCTLReset     = 1u << 0;
 constexpr uint8_t  kSDCTLRun       = 1u << 1;
+constexpr uint8_t  kSDCTLIOCE      = 1u << 2;  // Interrupt On Completion Enable
+constexpr uint8_t  kSDSTSBCIS      = 1u << 2;  // Buffer Completion Interrupt Status
 constexpr uint8_t  kSDSTSClearAll  = 0x1C;  // BCIS | FIFOE | DESE
 
 // Stream format: 48 kHz base, x1, /1, 16-bit, 2 channels
@@ -58,8 +68,59 @@ constexpr uint16_t kFormat48k16Stereo = 0x0011;
 // bits left-aligned, which is how HD Audio carries every sample larger than 16 bits.
 constexpr uint16_t kFormat48k24Stereo = 0x0031;
 
+// PCM size & rate capability bits (kParamPCMSupport 0x0A, Intel HDA spec 7.3.4.7)
+constexpr uint32_t kPCMRate44k1     = 1u << 5;
+constexpr uint32_t kPCMRate48k      = 1u << 6;
+constexpr uint32_t kPCMRate88k2     = 1u << 7;
+constexpr uint32_t kPCMRate96k      = 1u << 8;
+constexpr uint32_t kPCMRate176k4    = 1u << 9;
+constexpr uint32_t kPCMRate192k     = 1u << 10;
+constexpr uint32_t kPCMBit16        = 1u << 17;
+constexpr uint32_t kPCMBit20        = 1u << 18;
+constexpr uint32_t kPCMBit24        = 1u << 19;
+constexpr uint32_t kPCMDefault48k16 = kPCMRate48k | kPCMBit16;
+
+struct SampleRateSpec {
+    uint32_t rate;
+    uint32_t capBit;
+    uint16_t formatBits;
+};
+
+constexpr SampleRateSpec kSampleRateSpecs[] = {
+    {  44100, kPCMRate44k1,  0x4000 },
+    {  48000, kPCMRate48k,   0x0000 },
+    {  88200, kPCMRate88k2,  0x4800 },
+    {  96000, kPCMRate96k,   0x0800 },
+    { 176400, kPCMRate176k4, 0x5800 },
+    { 192000, kPCMRate192k,  0x1800 },
+};
+constexpr uint32_t kNumSampleRateSpecs = sizeof(kSampleRateSpecs) / sizeof(kSampleRateSpecs[0]);
+
+inline uint16_t encodeHDAFormat(uint32_t sampleRate, uint32_t bitDepth, uint32_t channels) {
+    if (channels < 1 || channels > 16) return 0;
+    uint16_t rateBits = 0xFFFF;
+    for (uint32_t i = 0; i < kNumSampleRateSpecs; i++) {
+        if (kSampleRateSpecs[i].rate == sampleRate) {
+            rateBits = kSampleRateSpecs[i].formatBits;
+            break;
+        }
+    }
+    if (rateBits == 0xFFFF) return 0;
+    uint16_t sizeBits = 0;
+    switch (bitDepth) {
+        case 16: sizeBits = 0x1u << 4; break;
+        case 20: sizeBits = 0x2u << 4; break;
+        case 24: sizeBits = 0x3u << 4; break;
+        case 32: sizeBits = 0x4u << 4; break;
+        default: return 0;
+    }
+    return static_cast<uint16_t>(rateBits | sizeBits | ((channels - 1) & 0xFu));
+}
+
 // Intel PCI configuration registers
 constexpr uint8_t  kPCITCSEL       = 0x44;  // traffic class select, bits 2:0
+constexpr uint8_t  kPCIIntelCGCTL  = 0x48;  // clock gating control (Intel PCH)
+constexpr uint8_t  kCGCTLMISCBDCGE = 1u << 6; // MISCBDCGE: cleared across reset on SKL/CML
 constexpr uint8_t  kPCIIntelDEVC   = 0x78;  // device control (PCH/SCH)
 constexpr uint16_t kDEVCNoSnoop    = 1u << 11;
 
@@ -106,6 +167,8 @@ constexpr uint8_t  kDigiConvertEnable    = 0x01;    // DigEn: S/PDIF output on
 // Verbs (4-bit verb, 16-bit payload)
 constexpr uint32_t kVerbSetConverterFormat = 0x2;
 constexpr uint32_t kVerbSetAmpGainMute     = 0x3;
+constexpr uint32_t kVerbSetProcCoef        = 0x4;  // Realtek vendor node 0x20
+constexpr uint32_t kVerbSetCoefIndex       = 0x5;
 constexpr uint16_t kAmpOutput  = 1u << 15;
 constexpr uint16_t kAmpInput   = 1u << 14;
 constexpr uint16_t kAmpLeft    = 1u << 13;

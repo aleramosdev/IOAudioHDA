@@ -18,9 +18,13 @@
 #include "IOAudioDevice.h"
 #include "HDAOutputPlan.hpp"
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODMACommand.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
+#include <libkern/OSAtomic.h>
 #include <kern/thread_call.h>
 #include <libkern/OSKextLib.h>
 
@@ -50,20 +54,38 @@ public:
     // 3 and up the other jacks), otherwise everything is group 0. Each output device has its
     // own stream descriptor.
     uint32_t streamBase(bool input, int group = 0) const {
-        return input ? inputStream : outputStream + streamSlot[group] * hda::kSDSize;
+        if (input) {
+            uint32_t slot = (group >= 0 && group < hda::kMaxInputs) ? static_cast<uint32_t>(group) : 0;
+            return inputStream + slot * hda::kSDSize;
+        }
+        return outputStream + streamSlot[group] * hda::kSDSize;
     }
+    uint32_t streamIndex(bool input, int group = 0) const {
+        uint32_t base = streamBase(input, group);
+        return (base >= hda::kRegSDBase) ? (base - hda::kRegSDBase) / hda::kSDSize : 0;
+    }
+    bool usingHardwareInterrupts() const { return interruptSource != nullptr; }
+    bool lowLatencyMode() const { return lowLatency; }
+    uint32_t readStreamPosition(uint32_t sdIndex) const;
+    uint32_t getConverterDelayFrames(bool input, int group) const;
+    void attachStreamInterrupt(uint32_t sdIndex, IOAudioHDAEngine *eng);
+    void detachStreamInterrupt(uint32_t sdIndex, IOAudioHDAEngine *eng);
     void startConverters(bool input, int group, uint8_t streamTag);
     void stopConverters(bool input, int group);
+    uint32_t getPCMCaps(bool input, int group) const;
+    void setConverterFormat(bool input, int group, uint16_t format);
     bool getVolumeRange(bool input, int group, uint32_t *numSteps, uint32_t *stepSize, uint32_t *offset) const;
     void setVolume(bool input, int group, uint32_t gain, bool mute);
     void setOutputLevels(int group, uint32_t left, uint32_t right, bool muteLeft, bool muteRight);
     const char *outputName(int group) const;        // name of one output (speakers, headphones...)
     const char *outputDeviceName(int group) const;  // name of the output device that plays it
-    const char *inputName() const;     // input device name, in the language of iahda-lang=
+    const char *inputName(int group = 0) const;     // input device name, in the language of iahda-lang=
     // One device per output: the device's only data source and its USB-Audio terminal type,
     // so macOS knows which device is the headphones (menu bar icon). False/0 otherwise.
     bool outputSource(int group, SInt32 *value, const char **name) const;
+    bool inputSource(int group, SInt32 *value, const char **name) const;
     UInt32 outputTerminalType(int group) const;
+    UInt32 inputTerminalType(int group) const;
 
     // Data sources: output = one per output found (speakers, line out, headphones),
     // input = built-in / external microphone. Fewer than 2 means no selector.
@@ -82,10 +104,18 @@ public:
 
 private:
     uint16_t pciVendor {0};
+    uint32_t numInputStreams {0};
     uint32_t outputStream {0};          // register offset of output stream descriptor 0
     uint32_t inputStream {0};           // register offset of input stream descriptor 0
-    hda::InputPath inputPath {};
-    bool inputPathValid {false};
+    hda::InputPath inputPaths[hda::kMaxInputs] {};
+    bool inputPathValid[hda::kMaxInputs] {};
+    bool splitInputs {false};
+    bool hotplugExternalMic {false};
+    bool externalMicFollowsHeadphones {false};
+    bool dellComboQuirk {false};
+    bool ctiaCoefEnabled {false};
+    bool lowLatency {false};
+    bool externalMicPlugged {false};
     hda::OutputPath outputPaths[hda::kMaxOutputs] {};  // speaker, headphones, line out, other jacks
     bool outputPathValid[hda::kMaxOutputs] {};
     uint8_t outputKind[hda::kMaxOutputs] {};         // hda::OutputKind
@@ -148,7 +178,7 @@ private:
     // Sample size of each converter, decided once when the paths are known: 24 bits when the
     // converter says it can carry them and the output is analog, 16 bits otherwise.
     uint16_t outputFormat[hda::kMaxOutputs] {};
-    uint16_t inputFormat {hda::kFormat48k16Stereo};
+    uint16_t inputFormat[hda::kMaxInputs] { hda::kFormat48k16Stereo, hda::kFormat48k16Stereo };
     uint16_t converterFormat(const hda::Codec *codec, const hda::Widget *converter, bool digital);
     void chooseSampleFormats();
     bool splitOutputs {false};          // one audio device per output (speakers, headphones, line out)
@@ -156,10 +186,33 @@ private:
     bool hotplugHeadphones {false};     // Headphones device exists only while plugged
     uint32_t streamSlot[hda::kMaxOutputs] {};  // output stream descriptor used by each group
     int dacUser[hda::kMaxOutputs] { -1, -1, -1, -1, -1, -1, -1, -1 };  // group attached to each output's DAC
-    VolumeNode inputVolumeNode {};
-    bool hasInputVolume {false};
-    uint32_t inputSteps {0}, inputStepSize {0}, inputOffset {0};
-    IOAudioHDAEngine *inputEngine {nullptr};
+    VolumeNode inputVolumeNode[hda::kMaxInputs] {};
+    bool hasInputVolume[hda::kMaxInputs] {};
+    uint32_t inputSteps[hda::kMaxInputs] {}, inputStepSize[hda::kMaxInputs] {}, inputOffset[hda::kMaxInputs] {};
+    IOAudioHDAEngine *inputEngines[hda::kMaxInputs] {};
+
+    // Hardware DMA Position Buffer (DPIB) and MSI/IOC DMA interrupts
+    static constexpr uint32_t kMaxStreams = 30;
+    IOBufferMemoryDescriptor *posBuffer {nullptr};
+    IODMACommand *posCommand {nullptr};
+    uint64_t posBusAddress {0};
+    volatile uint32_t *posEntries {nullptr};
+    bool dpibEnabled {false};
+    void setupPositionBuffer();
+    void enablePositionBuffer();
+    void disablePositionBuffer();
+    void releasePositionBuffer();
+
+    IOFilterInterruptEventSource *interruptSource {nullptr};
+    uint32_t totalStreams {0};
+    volatile uint32_t activeStreamIrqMask {0};
+    volatile uint32_t streamIrqPendingMask {0};
+    volatile uint64_t streamIrqRawNow[kMaxStreams] {};
+    volatile uint32_t streamIrqRawLpib[kMaxStreams] {};
+    IOAudioHDAEngine *streamEngines[kMaxStreams] {};
+    void setupInterrupts();
+    static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *sender);
+    static void interruptOccurred(OSObject *owner, IOInterruptEventSource *sender, int count);
 
     // Jack detection (polled)
     hda::InputPath micJackPath {};
@@ -211,8 +264,8 @@ private:
     void applySplitRoute();
     void setOutputPin(int index, bool on);
     void disableUnusedPins();
-    bool findInputPath(const hda::Codec *codec, int pass, hda::InputPath *path) const;
     void setupMicJack();
+    void applyRealtekHeadsetCoef(uint32_t codecAddress, bool enable);
     bool readPresence(uint32_t codec, uint32_t node, bool trigger);
     void applyOutputRoute(int index);
     int autoOutput() const;
@@ -222,6 +275,7 @@ private:
     static void jackTimerFired(OSObject *owner, IOTimerEventSource *sender);
     void pollJacks();
     void syncHeadphoneDevice();
+    void syncExternalMicDevice();
 
     // Graft onto macOS's IOAudioFamily, then create the audio devices
     IOTimerEventSource *familyTimer {nullptr};
@@ -246,7 +300,7 @@ private:
     static void requestFamilyLoad(thread_call_param_t owner, thread_call_param_t);
     int graftAppleFamily();
     bool createAudioDevices();
-    void setupInput();
+    void setupInput(int group = 0);
     void publishVolume(const char *key, uint32_t codec, uint32_t node, uint32_t caps);
 
     OSDictionary *probeCodec(uint32_t address);

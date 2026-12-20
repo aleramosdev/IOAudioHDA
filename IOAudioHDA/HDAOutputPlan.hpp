@@ -29,6 +29,7 @@ struct Widget {
     uint32_t caps;
     uint32_t pinCaps;
     uint32_t config;
+    uint32_t pcmCaps;
     uint8_t  connections[kMaxConnections];
 };
 
@@ -39,6 +40,7 @@ struct Codec {
     uint8_t  numWidgets;
     uint32_t vendorID;
     uint32_t subsystemID;
+    uint32_t pcmCaps;
     Widget   widgets[kMaxWidgets];
 };
 
@@ -363,6 +365,138 @@ inline void planOutputs(const Codec *const *codecs, uint32_t numCodecs, uint32_t
         plan->config[i] = pin ? pin->config : 0;
     }
     nameOutputs(plan, words);
+}
+
+// Inputs: group 0 = primary microphone (built-in when present, else jack/line-in),
+// group 1 = external / headset microphone on a second independent ADC when available.
+constexpr int kInputPrimary  = 0;
+constexpr int kInputExternal = 1;
+constexpr int kMaxInputs     = 2;
+
+struct InputPlan {
+    InputPath path[kMaxInputs] {};
+    bool      valid[kMaxInputs] {};
+    bool      split {false};
+    bool      micSwitch {false};
+    InputPath switchJackPath {};
+    bool      externalHotplug {false};
+    bool      externalFollowsHeadphones {false};
+    bool      dellComboQuirk {false};
+};
+
+inline bool findPinInputPath(const Codec *codec, const Widget *pin, InputPath *path, uint32_t excludeADC = 0) {
+    if (!codec || !pin || pin->type != kWidgetPin || !(pin->pinCaps & kPinCapsInput)) return false;
+    for (uint32_t a = 0; a < codec->numWidgets; a++) {
+        const Widget *adc = &codec->widgets[a];
+        if (adc->type != kWidgetAudioIn || (adc->caps & kWidgetCapsDigital)) continue;
+        if (excludeADC && adc->node == excludeADC) continue;
+        for (uint32_t c = 0; c < adc->numConnections; c++) {
+            if (adc->connections[c] == pin->node) {
+                *path = { codec->address, adc->node, 0, pin->node, static_cast<uint8_t>(c), 0 };
+                return true;
+            }
+            const Widget *via = findWidget(codec, adc->connections[c]);
+            if (!via || (via->type != kWidgetSelector && via->type != kWidgetMixer)) continue;
+            for (uint32_t v = 0; v < via->numConnections; v++) {
+                if (via->connections[v] == pin->node) {
+                    *path = { codec->address, adc->node, via->node, pin->node,
+                              static_cast<uint8_t>(c), static_cast<uint8_t>(v) };
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+inline bool findInputPathInCodec(const Codec *codec, int pass, InputPath *path, uint32_t excludeADC = 0) {
+    if (!codec) return false;
+    for (uint32_t i = 0; i < codec->numWidgets; i++) {
+        const Widget *pin = &codec->widgets[i];
+        if (pin->type != kWidgetPin || !(pin->pinCaps & kPinCapsInput)) continue;
+        uint32_t connectivity = pinConnectivity(pin->config);
+        uint32_t device = pinDevice(pin->config);
+        if (connectivity == kPinConnectivityNone) continue;
+        bool builtIn = connectivity != kPinConnectivityJack;
+        if (pass == 0 && !(device == kPinDeviceMicIn && builtIn)) continue;
+        if (pass == 1 && !(device == kPinDeviceMicIn && !builtIn)) continue;
+        if (pass == 2 && device != kPinDeviceLineIn) continue;
+        if (findPinInputPath(codec, pin, path, excludeADC)) return true;
+    }
+    return false;
+}
+
+inline void planInputs(const Codec *const *codecs, uint32_t numCodecs, uint32_t inputStreams,
+                       bool hasHeadphoneJack, bool forceComboMic, InputPlan *plan) {
+    *plan = InputPlan {};
+    if (!inputStreams) return;
+
+    for (int pass = 0; pass < 3 && !plan->valid[kInputPrimary]; pass++) {
+        for (uint32_t c = 0; c < numCodecs && !plan->valid[kInputPrimary]; c++) {
+            plan->valid[kInputPrimary] = findInputPathInCodec(codecs[c], pass, &plan->path[kInputPrimary]);
+        }
+    }
+    if (!plan->valid[kInputPrimary]) return;
+
+    const Codec *codec = nullptr;
+    for (uint32_t c = 0; c < numCodecs; c++) {
+        if (codecs[c] && codecs[c]->address == plan->path[kInputPrimary].codec) { codec = codecs[c]; break; }
+    }
+    if (!codec) return;
+
+    const Widget *primaryPin = findWidget(codec, plan->path[kInputPrimary].pin);
+    if (!primaryPin || pinConnectivity(primaryPin->config) == kPinConnectivityJack) return;
+
+    InputPath jack {};
+    if (inputStreams >= 2 && findInputPathInCodec(codec, 1, &jack, plan->path[kInputPrimary].adc)) {
+        const Widget *jackPin = findWidget(codec, jack.pin);
+        plan->path[kInputExternal] = jack;
+        plan->valid[kInputExternal] = true;
+        plan->split = true;
+        bool isAlc295Combo = (codec->vendorID == 0x10ec0295 && jack.pin == 0x19 && hasHeadphoneJack);
+        if (isAlc295Combo) {
+            plan->externalHotplug = true;
+            plan->externalFollowsHeadphones = true;
+        } else if (jackPin && (jackPin->pinCaps & kPinCapsPresence)) {
+            plan->externalHotplug = true;
+        } else if (hasHeadphoneJack) {
+            plan->externalHotplug = true;
+            plan->externalFollowsHeadphones = true;
+        }
+        return;
+    }
+
+    if (findInputPathInCodec(codec, 1, &jack, 0) &&
+        jack.adc == plan->path[kInputPrimary].adc && jack.via == plan->path[kInputPrimary].via) {
+        const Widget *adc = findWidget(codec, jack.adc);
+        const Widget *via = jack.via ? findWidget(codec, jack.via) : nullptr;
+        const Widget *pin = findWidget(codec, jack.pin);
+        bool selectorSwitch = via && via->type == kWidgetSelector;
+        bool adcSwitch = !jack.via && adc && adc->numConnections > 1;
+        if ((selectorSwitch || adcSwitch) && pin && (pin->pinCaps & kPinCapsPresence)) {
+            plan->micSwitch = true;
+            plan->switchJackPath = jack;
+            return;
+        }
+    }
+
+    bool isDellAlc295 = (codec->vendorID == 0x10ec0295 && (codec->subsystemID >> 16) == 0x1028);
+    bool allowComboQuirk = isDellAlc295 || (forceComboMic && (codec->vendorID >> 16) == 0x10ec);
+    if (inputStreams >= 2 && hasHeadphoneJack && allowComboQuirk) {
+        const Widget *pin19 = findWidget(codec, 0x19);
+        if (pin19 && pin19->node != plan->path[kInputPrimary].pin &&
+            pin19->type == kWidgetPin &&
+            (pin19->pinCaps & kPinCapsInput) && (pin19->pinCaps & kPinCapsVRef80) &&
+            pinConnectivity(pin19->config) == kPinConnectivityNone &&
+            findPinInputPath(codec, pin19, &jack, plan->path[kInputPrimary].adc)) {
+            plan->path[kInputExternal] = jack;
+            plan->valid[kInputExternal] = true;
+            plan->split = true;
+            plan->externalHotplug = true;
+            plan->externalFollowsHeadphones = true;
+            plan->dellComboQuirk = true;
+        }
+    }
 }
 
 } // namespace hda

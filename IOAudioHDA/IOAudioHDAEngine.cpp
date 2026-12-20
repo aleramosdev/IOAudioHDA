@@ -24,19 +24,24 @@ OSDefineMetaClassAndStructors(IOAudioHDAEngine, IOAudioEngine)
 
 namespace {
 
-constexpr UInt32   kSampleRate      = 48000;
-constexpr UInt32   kChannels        = 2;
-constexpr UInt32   kFramesPerBuffer = 32768;                // ~683 ms at 48 kHz
-constexpr UInt32   kBDLEntries      = 2;
-constexpr UInt32   kBDLOffset       = 0;                    // BDL at the start of the DMA buffer
-constexpr UInt32   kSampleOffsetInDMA = 4096;               // samples on the next page
-constexpr UInt32   kSampleOffset    = 512;                  // safety margin from the DMA position
-constexpr UInt32   kTimerPeriodMS   = 5;
-constexpr uint8_t  kOutputStreamTag    = 1;
-constexpr uint8_t  kInputStreamTag     = 2;
-constexpr uint8_t  kHeadphoneStreamTag = 3;
-constexpr uint8_t  kLineOutStreamTag   = 4;
-constexpr uint8_t  kFirstExtraStreamTag = 5;            // other jacks: 5 to 9 (tags go up to 15)
+constexpr UInt32   kDefaultSampleRate  = 48000;
+constexpr UInt32   kChannels           = 2;
+constexpr UInt32   kPollingFrames      = 32768;                // ~683 ms at 48 kHz (polling / Radeon ring)
+constexpr UInt32   kIRQFrames          = 8192;                 // ~170 ms at 48 kHz (MSI/IOC default)
+constexpr UInt32   kLowLatencyFrames   = 4096;                 // ~85 ms at 48 kHz (-iahdalowlatency)
+constexpr UInt32   kBDLEntries         = 2;
+constexpr UInt32   kBDLOffset          = 0;                    // BDL at the start of the DMA buffer
+constexpr UInt32   kSampleOffsetInDMA  = 4096;                 // samples on the next page
+constexpr UInt32   kSampleOffsetTimer  = 512;                  // safety margin under 5 ms polling at 48 kHz
+constexpr UInt32   kSampleOffsetIRQ    = 256;                  // tighter latency under MSI/IOC at 48 kHz
+constexpr UInt32   kSampleOffsetLowLat = 128;                  // ultra-low latency (-iahdalowlatency)
+constexpr UInt32   kTimerPeriodMS      = 5;
+constexpr uint8_t  kOutputStreamTag      = 1;
+constexpr uint8_t  kInputStreamTag       = 2;
+constexpr uint8_t  kHeadphoneStreamTag   = 3;
+constexpr uint8_t  kLineOutStreamTag     = 4;
+constexpr uint8_t  kFirstExtraStreamTag  = 5;            // other jacks: 5 to 9
+constexpr uint8_t  kExternalMicStreamTag = 10;           // second independent input ADC
 static_assert(kFirstExtraStreamTag + hda::kMaxOutputs - hda::kFirstExtraOutput - 1 <= 15, "stream tags are 4 bits");
 constexpr uint64_t kNanosPerSecond  = 1000000000ULL;
 
@@ -44,11 +49,38 @@ struct BDLEntry {
     uint32_t addressLow;
     uint32_t addressHigh;
     uint32_t length;
-    uint32_t flags;      // bit 0: interrupt on completion (unused)
+    uint32_t flags;      // bit 0: interrupt on completion
 };
 
-uint64_t framesToNanos(uint64_t frames) {
-    return (frames / kSampleRate) * kNanosPerSecond + ((frames % kSampleRate) * kNanosPerSecond) / kSampleRate;
+uint64_t framesToNanos(uint64_t frames, uint32_t rate) {
+    if (!rate) rate = kDefaultSampleRate;
+    return (frames / rate) * kNanosPerSecond + ((frames % rate) * kNanosPerSecond) / rate;
+}
+
+UInt32 safetyOffsetForRate(UInt32 rate, bool irqDriven, bool lowLat, UInt32 bufFrames) {
+    const UInt32 base = (irqDriven && lowLat) ? kSampleOffsetLowLat
+                      : irqDriven ? kSampleOffsetIRQ
+                      : kSampleOffsetTimer;
+    UInt32 off = static_cast<UInt32>((static_cast<uint64_t>(base) * rate + kDefaultSampleRate - 1) / kDefaultSampleRate);
+    if (off < 64) off = 64;
+    if (off > bufFrames / 4) off = bufFrames / 4;
+    return off;
+}
+
+IOAudioStreamFormat makePCMFormat(UInt32 bitDepth) {
+    const bool is24 = (bitDepth == 24);
+    IOAudioStreamFormat format = {
+        kChannels,
+        kIOAudioStreamSampleFormatLinearPCM,
+        kIOAudioStreamNumericRepresentationSignedInt,
+        static_cast<UInt8>(is24 ? 24 : 16),
+        static_cast<UInt8>(is24 ? 32 : 16),
+        static_cast<UInt8>(is24 ? kIOAudioStreamAlignmentHighByte : kIOAudioStreamAlignmentLowByte),
+        kIOAudioStreamByteOrderLittleEndian,
+        true,
+        0
+    };
+    return format;
 }
 
 } // namespace
@@ -57,8 +89,8 @@ bool IOAudioHDAEngine::initWithController(IOAudioHDAController *owner, bool isIn
     if (!owner || !super::init(nullptr)) return false;
     controller = owner;
     input = isInput;
-    group = isInput ? 0 : outputGroup;
-    streamTag = isInput ? kInputStreamTag
+    group = outputGroup;
+    streamTag = isInput ? (group == hda::kInputExternal ? kExternalMicStreamTag : kInputStreamTag)
               : group == 1 ? kHeadphoneStreamTag
               : group == 2 ? kLineOutStreamTag
               : group >= hda::kFirstExtraOutput ? static_cast<uint8_t>(kFirstExtraStreamTag + (group - hda::kFirstExtraOutput))
@@ -69,8 +101,8 @@ bool IOAudioHDAEngine::initWithController(IOAudioHDAController *owner, bool isIn
 // MARK: - DMA memory
 
 bool IOAudioHDAEngine::allocateDMA() {
-    // One physically contiguous buffer below 4 GB: BDL page, then the samples.
-    const UInt32 dmaSize = kSampleOffsetInDMA + bufferSize;
+    // One physically contiguous buffer below 4 GB: BDL page, then worst-case sample buffer.
+    const UInt32 dmaSize = kSampleOffsetInDMA + maxBufferSize;
     dmaBuffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
                     kIODirectionInOut | kIOMemoryPhysicallyContiguous, dmaSize, 0x00000000FFFFF000ULL);
     if (!dmaBuffer) {
@@ -97,19 +129,24 @@ bool IOAudioHDAEngine::allocateDMA() {
     }
     dmaAddress = segment.fIOVMAddr;
 
-    // Two BDL entries, half of the buffer each.
-    auto *bdl = reinterpret_cast<BDLEntry *>(static_cast<uint8_t *>(dmaBuffer->getBytesNoCopy()) + kBDLOffset);
-    for (UInt32 i = 0; i < kBDLEntries; i++) {
-        uint64_t address = dmaAddress + kSampleOffsetInDMA + i * (bufferSize / kBDLEntries);
-        bdl[i].addressLow  = OSSwapHostToLittleInt32(static_cast<uint32_t>(address));
-        bdl[i].addressHigh = OSSwapHostToLittleInt32(static_cast<uint32_t>(address >> 32));
-        bdl[i].length      = OSSwapHostToLittleInt32(bufferSize / kBDLEntries);
-        bdl[i].flags       = 0;
-    }
-
     sampleBuffer = static_cast<uint8_t *>(dmaBuffer->getBytesNoCopy()) + kSampleOffsetInDMA;
+    updateBDL();
     LOG("DMA buffer at 0x%llx (%u bytes)", dmaAddress, dmaSize);
     return true;
+}
+
+void IOAudioHDAEngine::updateBDL() {
+    if (!dmaBuffer || !bufferSize) return;
+    const bool useIOC = controller && controller->usingHardwareInterrupts() && !irqFallback;
+    auto *bdl = reinterpret_cast<BDLEntry *>(static_cast<uint8_t *>(dmaBuffer->getBytesNoCopy()) + kBDLOffset);
+    const UInt32 entryLen = bufferSize / kBDLEntries;
+    for (UInt32 i = 0; i < kBDLEntries; i++) {
+        uint64_t address = dmaAddress + kSampleOffsetInDMA + static_cast<uint64_t>(i) * entryLen;
+        bdl[i].addressLow  = OSSwapHostToLittleInt32(static_cast<uint32_t>(address));
+        bdl[i].addressHigh = OSSwapHostToLittleInt32(static_cast<uint32_t>(address >> 32));
+        bdl[i].length      = OSSwapHostToLittleInt32(entryLen);
+        bdl[i].flags       = (useIOC && i == kBDLEntries - 1) ? OSSwapHostToLittleInt32(1) : 0;
+    }
 }
 
 void IOAudioHDAEngine::releaseDMA() {
@@ -150,7 +187,18 @@ bool IOAudioHDAEngine::resetStream() {
     controller->write32(sd + hda::kSDBDPU, static_cast<uint32_t>(bdlAddress >> 32));
     controller->write8(sd + hda::kSDCTL2, static_cast<uint8_t>((controller->read8(sd + hda::kSDCTL2) & 0x0F) | (streamTag << 4)));
     controller->write8(sd + hda::kSDSTS, hda::kSDSTSClearAll);
+    updateLatency();
     return true;
+}
+
+void IOAudioHDAEngine::updateLatency() {
+    if (!controller || !bytesPerFrame) return;
+    uint32_t sd = controller->streamBase(input, group);
+    uint16_t fifoBytes = controller->read16(sd + hda::kSDFIFOS);
+    UInt32 latencyFrames = (fifoBytes / bytesPerFrame) +
+                           controller->getConverterDelayFrames(input, group);
+    if (input) setInputSampleLatency(latencyFrames);
+    else       setOutputSampleLatency(latencyFrames);
 }
 
 void IOAudioHDAEngine::stopStream() {
@@ -158,7 +206,7 @@ void IOAudioHDAEngine::stopStream() {
     uint8_t ctl = controller->read8(sd + hda::kSDCTL0);
     if (!(ctl & hda::kSDCTLRun)) return;
 
-    controller->write8(sd + hda::kSDCTL0, ctl & ~hda::kSDCTLRun);
+    controller->write8(sd + hda::kSDCTL0, ctl & ~(hda::kSDCTLRun | hda::kSDCTLIOCE));
     for (uint32_t wait = 0; wait < 1000 && (controller->read8(sd + hda::kSDCTL0) & hda::kSDCTLRun); wait++) {
         IODelay(10);
     }
@@ -170,20 +218,52 @@ void IOAudioHDAEngine::stopStream() {
 bool IOAudioHDAEngine::initHardware(IOService *provider) {
     if (!super::initHardware(provider)) return false;
 
-    // The sample format is the controller's answer, the same one its converters were set to.
+    const bool useIRQ = controller->usingHardwareInterrupts();
+    framesPerBuffer = (useIRQ && !controller->onRadeonGraphics())
+                    ? (controller->lowLatencyMode() ? kLowLatencyFrames : kIRQFrames)
+                    : kPollingFrames;
+
+    uint32_t pcmCaps = controller->getPCMCaps(input, group);
     hdaFormat = controller->streamFormatFor(input, group);
-    deepSamples = hdaFormat == hda::kFormat48k24Stereo;
+    bool supports24 = (hdaFormat == hda::kFormat48k24Stereo) && ((pcmCaps & hda::kPCMBit24) != 0);
+    bool supports16 = (pcmCaps & hda::kPCMBit16) != 0 || !supports24;
+
+    currentSampleRate = kDefaultSampleRate;
+    if (!(pcmCaps & hda::kPCMRate48k)) {
+        for (uint32_t i = 0; i < hda::kNumSampleRateSpecs; i++) {
+            if (pcmCaps & hda::kSampleRateSpecs[i].capBit) {
+                currentSampleRate = hda::kSampleRateSpecs[i].rate;
+                break;
+            }
+        }
+    }
+    currentBitDepth = supports24 ? 24 : 16;
+    deepSamples = (currentBitDepth == 24);
     bytesPerFrame = kChannels * (deepSamples ? 4 : 2);
-    bufferSize = kFramesPerBuffer * bytesPerFrame;
+    maxBufferSize = framesPerBuffer * kChannels * (supports24 ? 4 : 2);
+    bufferSize = framesPerBuffer * bytesPerFrame;
+    hdaFormat = hda::encodeHDAFormat(currentSampleRate, currentBitDepth, kChannels);
+    if (!hdaFormat) {
+        currentSampleRate = kDefaultSampleRate;
+        currentBitDepth = 16;
+        deepSamples = false;
+        bytesPerFrame = kChannels * 2;
+        bufferSize = framesPerBuffer * bytesPerFrame;
+        hdaFormat = hda::kFormat48k16Stereo;
+    }
 
-    setDescription(input ? controller->inputName() : controller->outputDeviceName(group));
+    setDescription(input ? controller->inputName(group) : controller->outputDeviceName(group));
 
-    IOAudioSampleRate rate = { kSampleRate, 0 };
+    IOAudioSampleRate rate = { currentSampleRate, 0 };
     setSampleRate(&rate);
-    setNumSampleFramesPerBuffer(kFramesPerBuffer);
-    setProperty("IOAudioHDABufferFrames", kFramesPerBuffer, 32);
-    if (input) setInputSampleOffset(kSampleOffset);   // clients read this far behind the DMA position
-    else       setSampleOffset(kSampleOffset);        // clients write this far ahead of it
+    setNumSampleFramesPerBuffer(framesPerBuffer);
+    setProperty("IOAudioHDABufferFrames", framesPerBuffer, 32);
+    nanoseconds_to_absolutetime(framesToNanos(framesPerBuffer / 2, currentSampleRate), &minWrapIntervalAbs);
+    UInt32 offset = safetyOffsetForRate(currentSampleRate, useIRQ && !irqFallback,
+                                        controller->lowLatencyMode(), framesPerBuffer);
+    if (input) setInputSampleOffset(offset);   // clients read this far behind the DMA position
+    else       setSampleOffset(offset);        // clients write this far ahead of it
+    updateLatency();
 
     if (!allocateDMA()) return false;
 
@@ -194,28 +274,40 @@ bool IOAudioHDAEngine::initHardware(IOService *provider) {
         OSSafeReleaseNULL(stream);
         return false;
     }
-    if (!input) {
-        UInt32 terminal = controller->outputTerminalType(group);
-        if (terminal) stream->setTerminalType(terminal);
-    }
-
-    IOAudioStreamFormat format = {
-        kChannels,
-        kIOAudioStreamSampleFormatLinearPCM,
-        kIOAudioStreamNumericRepresentationSignedInt,
-        static_cast<UInt8>(deepSamples ? 24 : 16),    // bit depth
-        static_cast<UInt8>(deepSamples ? 32 : 16),    // bit width: 24-bit samples sit in 32-bit containers
-        static_cast<UInt8>(deepSamples ? kIOAudioStreamAlignmentHighByte : kIOAudioStreamAlignmentLowByte),
-        kIOAudioStreamByteOrderLittleEndian,
-        true,                                 // mixable
-        0                                     // driver tag
-    };
+    UInt32 terminal = input ? controller->inputTerminalType(group) : controller->outputTerminalType(group);
+    if (terminal) stream->setTerminalType(terminal);
 
     stream->setSampleBuffer(sampleBuffer, bufferSize);
-    stream->addAvailableFormat(&format, &rate, &rate);
-    stream->setFormat(&format);
+
+    const UInt32 bitDepths[2] = { 16, 24 };
+    uint32_t formatCount = 0;
+    char fmtSummary[128] = "";
+    for (UInt32 bd : bitDepths) {
+        if ((bd == 16 && !supports16) || (bd == 24 && !supports24)) continue;
+        IOAudioStreamFormat fmt = makePCMFormat(bd);
+        for (uint32_t i = 0; i < hda::kNumSampleRateSpecs; i++) {
+            if (!(pcmCaps & hda::kSampleRateSpecs[i].capBit)) continue;
+            IOAudioSampleRate sr = { hda::kSampleRateSpecs[i].rate, 0 };
+            stream->addAvailableFormat(&fmt, &sr, &sr);
+            formatCount++;
+        }
+        char item[24];
+        snprintf(item, sizeof(item), "%s%u-bit", fmtSummary[0] ? ", " : "", static_cast<unsigned>(bd));
+        strlcat(fmtSummary, item, sizeof(fmtSummary));
+    }
+    if (!formatCount) {
+        IOAudioStreamFormat fallback = makePCMFormat(16);
+        stream->addAvailableFormat(&fallback, &rate, &rate);
+        strlcpy(fmtSummary, "16-bit", sizeof(fmtSummary));
+    }
+
+    IOAudioStreamFormat initialFormat = makePCMFormat(currentBitDepth);
+    stream->setFormat(&initialFormat, false);
     addAudioStream(stream);
     stream->release();
+
+    controller->setConverterFormat(input, group, hdaFormat);
+    setProperty("IOAudioHDAPCMFormats", fmtSummary);
 
     createControls();
     createDataSource();
@@ -227,9 +319,10 @@ bool IOAudioHDAEngine::initHardware(IOService *provider) {
         return false;
     }
 
-    setProperty("IOAudioHDASampleBits", deepSamples ? 24 : 16, 32);
-    LOG("%s engine ready: %u Hz, %u ch, %d-bit, %u frames, stream at 0x%x", input ? "input" : "output",
-        kSampleRate, kChannels, deepSamples ? 24 : 16, kFramesPerBuffer, controller->streamBase(input, group));
+    setProperty("IOAudioHDASampleBits", currentBitDepth, 32);
+    LOG("%s engine ready: %u Hz, %u ch, %u-bit (%s), %u frames, stream at 0x%x", input ? "input" : "output",
+        static_cast<unsigned>(currentSampleRate), kChannels, static_cast<unsigned>(currentBitDepth),
+        fmtSummary, static_cast<unsigned>(framesPerBuffer), controller->streamBase(input, group));
     return true;
 }
 
@@ -239,6 +332,7 @@ void IOAudioHDAEngine::stop(IOService *provider) {
         if (getWorkLoop()) getWorkLoop()->removeEventSource(timer);
     }
     if (controller && dmaAddress) {
+        controller->detachStreamInterrupt(controller->streamIndex(input, group), this);
         stopStream();
         controller->stopConverters(input, group);
     }
@@ -253,36 +347,92 @@ void IOAudioHDAEngine::free() {
 }
 
 IOReturn IOAudioHDAEngine::performAudioEngineStart() {
+    if (sampleBuffer && bufferSize) bzero(sampleBuffer, bufferSize);
+    updateBDL();
     if (!resetStream()) return kIOReturnError;
     controller->startConverters(input, group, streamTag);
     restoreLevels();   // a shared DAC takes this device's own volume
 
     lastFrame = 0;
+    lastWrapTime = 0;
+    irqWrapCount = 0;
+    irqActive = controller->usingHardwareInterrupts() && !irqFallback;
     running = true;
 
     uint32_t sd = controller->streamBase(input, group);
+    uint32_t sdIdx = controller->streamIndex(input, group);
+    if (irqActive) {
+        controller->attachStreamInterrupt(sdIdx, this);
+    }
+
     AbsoluteTime stamp = 0;
     clock_get_uptime(&stamp);
-    controller->write8(sd + hda::kSDCTL0, controller->read8(sd + hda::kSDCTL0) | hda::kSDCTLRun);
+    lastWrapTime = stamp;
+    uint8_t startBits = hda::kSDCTLRun | (irqActive ? hda::kSDCTLIOCE : 0);
+    controller->write8(sd + hda::kSDCTL0, controller->read8(sd + hda::kSDCTL0) | startBits);
     takeTimeStamp(false, &stamp);
 
-    timer->setTimeoutMS(kTimerPeriodMS);
-    LOG("%s engine started", input ? "input" : "output");
+    UInt32 watchdogMS = static_cast<UInt32>((framesToNanos(framesPerBuffer, currentSampleRate) * 2ULL) / 1000000ULL + 100ULL);
+    if (watchdogMS < 350) watchdogMS = 350;
+    timer->setTimeoutMS(irqActive ? watchdogMS : kTimerPeriodMS);
+    LOG("%s engine started (%s)", input ? "input" : "output", irqActive ? "MSI/IOC" : "5 ms timer");
     return kIOReturnSuccess;
 }
 
 IOReturn IOAudioHDAEngine::performAudioEngineStop() {
     running = false;
+    irqActive = false;
     timer->cancelTimeout();
+    controller->detachStreamInterrupt(controller->streamIndex(input, group), this);
     stopStream();
     controller->stopConverters(input, group);
+    if (sampleBuffer && bufferSize) bzero(sampleBuffer, bufferSize);
     LOG("%s engine stopped", input ? "input" : "output");
     return kIOReturnSuccess;
 }
 
+IOReturn IOAudioHDAEngine::performFormatChange(IOAudioStream *audioStream,
+                                               const IOAudioStreamFormat *newFormat,
+                                               const IOAudioSampleRate *newSampleRate) {
+    if (!audioStream || !newFormat) return kIOReturnBadArgument;
+    if (newFormat->fNumChannels != kChannels) return kIOReturnBadArgument;
+    if (newFormat->fBitDepth != 16 && newFormat->fBitDepth != 24) return kIOReturnBadArgument;
+
+    UInt32 targetRate = newSampleRate ? newSampleRate->whole : currentSampleRate;
+    uint16_t encoded = hda::encodeHDAFormat(targetRate, newFormat->fBitDepth, newFormat->fNumChannels);
+    if (!encoded) return kIOReturnBadArgument;
+
+    uint32_t newBytesPerFrame = (newFormat->fBitWidth / 8) * newFormat->fNumChannels;
+    uint32_t newBufferSize = framesPerBuffer * newBytesPerFrame;
+    if (newBufferSize == 0 || newBufferSize > maxBufferSize) return kIOReturnBadArgument;
+
+    currentSampleRate = targetRate;
+    currentBitDepth = newFormat->fBitDepth;
+    deepSamples = (currentBitDepth == 24);
+    bytesPerFrame = newBytesPerFrame;
+    bufferSize = newBufferSize;
+    hdaFormat = encoded;
+
+    audioStream->setSampleBuffer(sampleBuffer, bufferSize);
+    updateBDL();
+    nanoseconds_to_absolutetime(framesToNanos(framesPerBuffer / 2, currentSampleRate), &minWrapIntervalAbs);
+    UInt32 offset = safetyOffsetForRate(currentSampleRate, controller->usingHardwareInterrupts() && !irqFallback,
+                                        controller->lowLatencyMode(), framesPerBuffer);
+    if (input) setInputSampleOffset(offset);
+    else       setSampleOffset(offset);
+    updateLatency();
+
+    controller->setConverterFormat(input, group, hdaFormat);
+    setProperty("IOAudioHDASampleBits", currentBitDepth, 32);
+    LOG("%s format changed: %u Hz, %u-bit (SDFMT=0x%04x)",
+        input ? "input" : "output", static_cast<unsigned>(currentSampleRate),
+        static_cast<unsigned>(currentBitDepth), hdaFormat);
+    return kIOReturnSuccess;
+}
+
 uint32_t IOAudioHDAEngine::readPositionFrames() {
-    uint32_t bytes = controller->read32(controller->streamBase(input, group) + hda::kSDLPIB);
-    if (bytes >= bufferSize) bytes = 0;
+    uint32_t bytes = controller->readStreamPosition(controller->streamIndex(input, group));
+    if (!bufferSize || !bytesPerFrame || bytes >= bufferSize) bytes = 0;
     return bytes / bytesPerFrame;
 }
 
@@ -299,16 +449,46 @@ void IOAudioHDAEngine::checkWrap() {
     if (frame < lastFrame) {
         // The buffer wrapped `frame` frames ago: report the exact wrap time.
         uint64_t elapsed = 0;
-        nanoseconds_to_absolutetime(framesToNanos(frame), &elapsed);
+        nanoseconds_to_absolutetime(framesToNanos(frame, currentSampleRate), &elapsed);
         AbsoluteTime stamp = now - elapsed;
         takeTimeStamp(true, &stamp);
     }
     lastFrame = frame;
 }
 
+void IOAudioHDAEngine::handleInterruptWrap(uint64_t now, uint32_t lpib) {
+    if (!running) return;
+    uint32_t frame = (bufferSize && bytesPerFrame && lpib < bufferSize) ? (lpib / bytesPerFrame) : 0;
+    uint64_t elapsed = 0;
+    if (frame < framesPerBuffer / 2) {
+        nanoseconds_to_absolutetime(framesToNanos(frame, currentSampleRate), &elapsed);
+    }
+    AbsoluteTime stamp = (now > elapsed) ? (now - elapsed) : now;
+    if (lastWrapTime && stamp > lastWrapTime && (stamp - lastWrapTime) < minWrapIntervalAbs) {
+        return;
+    }
+    lastWrapTime = stamp;
+    takeTimeStamp(true, &stamp);
+    lastFrame = frame;
+    irqWrapCount++;
+}
+
 void IOAudioHDAEngine::timerFired(OSObject *owner, IOTimerEventSource *sender) {
     IOAudioHDAEngine *self = OSDynamicCast(IOAudioHDAEngine, owner);
     if (!self || !self->running) return;
+    if (self->irqActive) {
+        if (self->irqWrapCount > 0) return;
+        LOG("%s stream received no DMA interrupt, falling back to 5 ms timer",
+            self->input ? "input" : "output");
+        self->irqActive = false;
+        self->irqFallback = true;
+        UInt32 offset = safetyOffsetForRate(self->currentSampleRate, false, false, self->framesPerBuffer);
+        if (self->input) self->setInputSampleOffset(offset);
+        else             self->setSampleOffset(offset);
+        uint32_t sd = self->controller->streamBase(self->input, self->group);
+        self->controller->write8(sd + hda::kSDCTL0, self->controller->read8(sd + hda::kSDCTL0) & ~hda::kSDCTLIOCE);
+        self->controller->detachStreamInterrupt(self->controller->streamIndex(self->input, self->group), self);
+    }
     self->checkWrap();
     sender->setTimeoutMS(kTimerPeriodMS);
 }
@@ -359,7 +539,15 @@ bool IOAudioHDAEngine::createControls() {
         setProperty("IOAudioHDAMuted", static_cast<UInt32>(0), 32);
     }
 
-    volume = static_cast<SInt32>(offset ? offset : steps);
+    SInt32 zeroDbStep = static_cast<SInt32>(offset ? offset : steps);
+    if (!input && quarterDBPerStep > 0) {
+        SInt32 attenSteps = (15 * 4) / quarterDBPerStep;
+        SInt32 safeFloor = static_cast<SInt32>(steps / 2);
+        volume = (zeroDbStep > attenSteps) ? (zeroDbStep - attenSteps) : safeFloor;
+        if (volume < safeFloor) volume = safeFloor;
+    } else {
+        volume = zeroDbStep;
+    }
     muted = false;
     levelSteps = steps;
     leftLevel = rightLevel = volume;
@@ -501,6 +689,9 @@ void IOAudioHDAEngine::createDataSource() {
         // One device per output: a single source naming what this device is (headphones icon).
         count = 1;
         initial = values[0];
+    } else if (input && controller->inputSource(group, &values[0], &names[0])) {
+        count = 1;
+        initial = values[0];
     } else {
         count = controller->dataSources(input, values, names, 3);
         if (count < (input ? 1u : 2u)) return;   // an input is named even when it is the only one
@@ -553,7 +744,7 @@ IOReturn IOAudioHDAEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf
                                              UInt32 numSampleFrames, const IOAudioStreamFormat *streamFormat,
                                              IOAudioStream *audioStream) {
     if (!mixBuf || !sampleBuf || !streamFormat) return kIOReturnBadArgument;
-    if (firstSampleFrame + numSampleFrames > kFramesPerBuffer) return kIOReturnBadArgument;
+    if (firstSampleFrame + numSampleFrames > framesPerBuffer) return kIOReturnBadArgument;
 
     UInt32 channels = streamFormat->fNumChannels;
     const Float32 *src = static_cast<const Float32 *>(mixBuf) + firstSampleFrame * channels;
@@ -615,7 +806,7 @@ IOReturn IOAudioHDAEngine::convertInputSamples(const void *sampleBuf, void *dest
                                                UInt32 numSampleFrames, const IOAudioStreamFormat *streamFormat,
                                                IOAudioStream *audioStream) {
     if (!sampleBuf || !destBuf || !streamFormat) return kIOReturnBadArgument;
-    if (firstSampleFrame + numSampleFrames > kFramesPerBuffer) return kIOReturnBadArgument;
+    if (firstSampleFrame + numSampleFrames > framesPerBuffer) return kIOReturnBadArgument;
 
     // The destination is the client buffer: it starts at its own beginning.
     UInt32 channels = streamFormat->fNumChannels;
