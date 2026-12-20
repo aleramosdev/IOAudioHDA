@@ -195,8 +195,9 @@ void IOAudioHDAEngine::updateLatency() {
     if (!controller || !bytesPerFrame) return;
     uint32_t sd = controller->streamBase(input, group);
     uint16_t fifoBytes = controller->read16(sd + hda::kSDFIFOS);
-    UInt32 latencyFrames = (fifoBytes / bytesPerFrame) +
-                           controller->getConverterDelayFrames(input, group);
+    // Intel PCHs may report SDnFIFOS = 0 before the first SDnFMT write; fall back to a 32-frame floor.
+    UInt32 fifoFrames = fifoBytes ? (fifoBytes / bytesPerFrame) : 32u;
+    UInt32 latencyFrames = fifoFrames + controller->getConverterDelayFrames(input, group);
     if (input) setInputSampleLatency(latencyFrames);
     else       setOutputSampleLatency(latencyFrames);
 }

@@ -134,8 +134,9 @@ function engineLines(controller) {
         const streams = findAll(engine.IORegistryEntryChildren, (n) => n.IOAudioStreamDirection !== undefined, []);
         const input = streams.some((s) => s.IOAudioStreamDirection === 1);
         const running = engine.IOAudioEngineState === 1;
+        const fmts = engine.IOAudioHDAPCMFormats ? '  [' + engine.IOAudioHDAPCMFormats + ']' : '';
         lines.push('  ' + pad(engine.IOAudioEngineDescription || '?', 32) + pad(input ? 'input' : 'output', 8) +
-                   (running ? 'playing' : 'idle'));
+                   (running ? 'playing' : 'idle') + fmts);
         findAll(engine.IORegistryEntryChildren, (n) => n.IOAudioControlSubType !== undefined, []).forEach((c) => {
             const sub = fourcc(c.IOAudioControlSubType);
             const channel = c.IOAudioControlChannelID === 0 ? 'all' : c.IOAudioControlChannelID === 1 ? 'left'
@@ -198,7 +199,7 @@ function report(controllers, system, kexts, devices) {
         const paths = [
             ['Speakers', 'IOAudioHDASpeakerPath'], ['Headphones', 'IOAudioHDAHeadphonePath'],
             ['Line Out', 'IOAudioHDALineOutPath'], ['Microphone', 'IOAudioHDAMicPath'],
-            ['Mic jack', 'IOAudioHDAMicJackPath'],
+            ['External Mic', 'IOAudioHDAExternalMicPath'], ['Mic jack', 'IOAudioHDAMicJackPath'],
         ].filter((p) => c[p[1]]);
         if (paths.length || c.IOAudioHDAExtraOutputs || c.IOAudioHDAHDMI) {
             L.push('');
@@ -221,8 +222,11 @@ function report(controllers, system, kexts, devices) {
         }
 
         const info = [
+            ['Interrupts', 'IOAudioHDAInterrupts'],
             ['Active output', 'IOAudioHDAActiveOutput'], ['Jack detection', 'IOAudioHDAJackDetection'],
-            ['Headphones device', 'IOAudioHDAHeadphoneDevice'], ['Mic boost', 'IOAudioHDAMicBoost'],
+            ['Headphones device', 'IOAudioHDAHeadphoneDevice'],
+            ['External mic device', 'IOAudioHDAExternalMicDevice'],
+            ['Mic boost', 'IOAudioHDAMicBoost'], ['External mic boost', 'IOAudioHDAExternalMicBoost'],
             ['Jacks turned off', 'IOAudioHDAUnusedPinsOff'],
         ].filter((p) => c[p[1]] !== undefined);
         if (info.length) {
