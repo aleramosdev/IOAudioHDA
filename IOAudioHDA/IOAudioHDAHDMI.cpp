@@ -675,7 +675,7 @@ void IOAudioHDAController::prepareHDMIStream(int group) {
             LOG("HDMI: Intel display codec was reset, pins shown again (0x%08x -> 0x%08x)", before, after);
         }
         bool displayPort = (i == 0 && outputDP[group]) || pinIsDisplayPort(path.codec, path.pin);
-        configurePath(path, hda::kFormat48k16Stereo, false, true);
+        configurePath(path, streamFormatFor(false, group), false, true);
         setupHDMIPath(path, displayPort);
         enableDigitalPin(codec, pin);
     }

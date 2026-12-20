@@ -1174,6 +1174,19 @@ uint32_t IOAudioHDAController::getPCMCaps(bool input, int group) const {
     return caps ? caps : hda::kPCMDefault48k16;
 }
 
+bool IOAudioHDAController::supports24Bit(bool input, int group) const {
+    uint32_t caps = getPCMCaps(input, group);
+    if (!(caps & hda::kPCMBit24)) return false;
+    if (!input && splitOutputs && group >= 0 && group < hda::kMaxOutputs) {
+        if (outputKind[group] == hda::kKindDigital || outputKind[group] == hda::kKindHDMI) return false;
+    }
+    return true;
+}
+
+void IOAudioHDAController::resetStreamPositionTracking(uint32_t sdIndex) {
+    if (sdIndex < kMaxStreams) dpibSeenNonZero[sdIndex] = false;
+}
+
 void IOAudioHDAController::setConverterFormat(bool input, int group, uint16_t format) {
     if (!format) return;
     if (input) {
@@ -1196,11 +1209,13 @@ void IOAudioHDAController::setConverterFormat(bool input, int group, uint16_t fo
     }
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i] || groupOf(i) != group) continue;
+        outputFormat[i] = format;
         sendVerb16(outputPaths[i].codec, outputPaths[i].dac, hda::kVerbSetConverterFormat, format);
     }
 }
 
 void IOAudioHDAController::setupOutputs() {
+    for (int i = 0; i < hda::kMaxOutputs; i++) outputPinState[i] = -1;
     // Audio function group of each codec used to D0 once, then give it time to settle.
     uint32_t powered = 0;
     for (int i = 0; i < hda::kMaxOutputs; i++) {
@@ -1438,8 +1453,21 @@ void IOAudioHDAController::setupInput(int group) {
             sendVerb(codec->address, via->node, hda::kVerbSetConnectSelect, path.viaConnection, nullptr);
         } else if (via->caps & hda::kWidgetCapsInAmp) {
             uint32_t gain = ampOffset(codec, via, false);
-            for (uint32_t v = 0; v < via->numConnections; v++) {
-                uint32_t val = (v == path.viaConnection) ? gain : 0x80u;
+            uint32_t inputs = via->numConnections > 16 ? 16 : via->numConnections;
+            for (uint32_t v = 0; v < inputs; v++) {
+                bool needed = (v == path.viaConnection);
+                if (!needed && splitInputs) {
+                    for (int other = 0; other < hda::kMaxInputs; other++) {
+                        if (other != group && inputPathValid[other] &&
+                            inputPaths[other].codec == path.codec &&
+                            inputPaths[other].via == path.via &&
+                            inputPaths[other].viaConnection == v) {
+                            needed = true;
+                            break;
+                        }
+                    }
+                }
+                uint32_t val = needed ? gain : 0x80u;
                 sendVerb16(codec->address, via->node, hda::kVerbSetAmpGainMute,
                            hda::kAmpInput | hda::kAmpLeft | hda::kAmpRight | (v << 8) | val);
             }
@@ -1550,7 +1578,7 @@ void IOAudioHDAController::applyRealtekHeadsetCoef(uint32_t codecAddress, bool e
     if (!codec || (codec->vendorID >> 16) != 0x10ec || !findWidget(codec, 0x20)) return;
     sendVerb16(codecAddress, 0x20, hda::kVerbSetCoefIndex, 0x0045);
     uint32_t cur = 0;
-    if (!sendVerb(codecAddress, 0x20, 0xC00, 0, &cur)) return;
+    if (!sendVerb(codecAddress, 0x20, hda::kVerbGetProcCoef, 0, &cur)) return;
     uint32_t mask = 0xF800u;
     uint32_t val  = enable ? 0xD000u : 0xC000u;
     uint16_t next = static_cast<uint16_t>((cur & ~mask) | (val & mask));
@@ -1597,6 +1625,11 @@ int IOAudioHDAController::autoOutput() const {
 }
 
 void IOAudioHDAController::setOutputPin(int index, bool on) {
+    if (index < 0 || index >= hda::kMaxOutputs) return;
+    int8_t desired = on ? 1 : 0;
+    if (outputPinState[index] == desired) return;
+    outputPinState[index] = desired;
+
     const hda::OutputPath &path = outputPaths[index];
     const hda::Codec *codec = findCodec(path.codec);
     const hda::Widget *pin = codec ? findWidget(codec, path.pin) : nullptr;
@@ -1613,8 +1646,8 @@ void IOAudioHDAController::setOutputPin(int index, bool on) {
                        hda::kAmpOutput | hda::kAmpLeft | hda::kAmpRight | 0x80u);
             IOSleep(2);
         }
-        sendVerb(path.codec, path.pin, hda::kVerbSetPinControl, 0, nullptr);
         if (hasSpeakerEAPD) sendVerb(path.codec, path.pin, hda::kVerbSetEAPD, 0, nullptr);
+        sendVerb(path.codec, path.pin, hda::kVerbSetPinControl, 0, nullptr);
     } else {
         if (hasSpeakerEAPD) {
             sendVerb(path.codec, path.pin, hda::kVerbSetEAPD, hda::kEAPDEnable, nullptr);
@@ -1921,9 +1954,17 @@ void IOAudioHDAController::pollJacks() {
     for (int i = 1; i <= 2; i++) {               // headphones, line out
         if (!outputPathValid[i] || !outputPresence[i]) continue;
         bool plugged = readPresence(outputPaths[i].codec, outputPaths[i].pin, !jackStateKnown);
-        if (plugged != outputPlugged[i]) {
+        if (!jackStateKnown) {
             outputPlugged[i] = plugged;
-            changed = true;
+            outputDebounce[i] = 0;
+        } else if (plugged != outputPlugged[i]) {
+            if (++outputDebounce[i] >= 2) {
+                outputPlugged[i] = plugged;
+                outputDebounce[i] = 0;
+                changed = true;
+            }
+        } else {
+            outputDebounce[i] = 0;
         }
     }
     if (changed) {
@@ -1940,10 +1981,20 @@ void IOAudioHDAController::pollJacks() {
 
     if (micSwitch) {
         bool plugged = readPresence(micJackPath.codec, micJackPath.pin, !jackStateKnown);
-        if (!jackStateKnown || plugged != micPlugged) {
+        if (!jackStateKnown) {
             micPlugged = plugged;
+            micDebounce = 0;
             applyInputRoute(plugged);
             if (inputEngines[0]) inputEngines[0]->notifyDataSource(currentDataSource(true));
+        } else if (plugged != micPlugged) {
+            if (++micDebounce >= 2) {
+                micPlugged = plugged;
+                micDebounce = 0;
+                applyInputRoute(plugged);
+                if (inputEngines[0]) inputEngines[0]->notifyDataSource(currentDataSource(true));
+            }
+        } else {
+            micDebounce = 0;
         }
     }
 
@@ -1951,9 +2002,18 @@ void IOAudioHDAController::pollJacks() {
         bool plugged = externalMicFollowsHeadphones
             ? outputPlugged[1]
             : readPresence(inputPaths[1].codec, inputPaths[1].pin, !jackStateKnown);
-        if (!jackStateKnown || plugged != externalMicPlugged) {
+        if (!jackStateKnown) {
             externalMicPlugged = plugged;
+            extMicDebounce = 0;
             if (ctiaCoefEnabled) applyRealtekHeadsetCoef(inputPaths[1].codec, plugged);
+        } else if (plugged != externalMicPlugged) {
+            if (externalMicFollowsHeadphones || ++extMicDebounce >= 2) {
+                externalMicPlugged = plugged;
+                extMicDebounce = 0;
+                if (ctiaCoefEnabled) applyRealtekHeadsetCoef(inputPaths[1].codec, plugged);
+            }
+        } else {
+            extMicDebounce = 0;
         }
     }
     jackStateKnown = true;
@@ -1967,13 +2027,14 @@ IOReturn IOAudioHDAController::performPowerStateChange(IOAudioDevicePowerState o
     IOReturn result = super::performPowerStateChange(oldPowerState, newPowerState, microsecondsUntilComplete);
 
     if (newPowerState == kIOAudioDeviceSleep) {
-        // The engines are already paused by IOAudioFamily; stop polling, DPIB, and mask IRQs.
+        // The engines are already paused by IOAudioFamily; stop polling, mask IRQs, then disable DPIB.
         if (jackTimer) jackTimer->cancelTimeout();
         if (displayTimer) displayTimer->cancelTimeout();
-        disablePositionBuffer();
+        if (interruptSource) interruptSource->disable();
         if (registers) write32(hda::kRegINTCTL, 0);
-        activeStreamIrqMask = 0;
-        streamIrqPendingMask = 0;
+        OSBitAndAtomic(0u, &activeStreamIrqMask);
+        OSBitAndAtomic(0u, &streamIrqPendingMask);
+        disablePositionBuffer();
         quietOutputs();
         LOG("going to sleep");
     } else if (oldPowerState == kIOAudioDeviceSleep) {
@@ -2013,6 +2074,7 @@ void IOAudioHDAController::quietOutputs() {
         }
         if (pass == 0) IOSleep(5);   // the amplifiers settle before the speaker amplifier goes off
     }
+    for (int i = 0; i < hda::kMaxOutputs; i++) outputPinState[i] = -1;
     LOG("outputs muted and turned off before power down");
 }
 
@@ -2031,6 +2093,13 @@ void IOAudioHDAController::restoreAfterWake() {
         return;
     }
     enablePositionBuffer();
+    if (interruptSource) interruptSource->enable();
+
+    for (uint32_t c = 0; c < numCodecs; c++) {
+        if (!codecs[c]) continue;
+        uint32_t vnode = intelVendorNode(codecs[c]->vendorID);
+        if (vnode) showIntelDisplayPins(codecs[c]->address, vnode, nullptr, nullptr);
+    }
 
     // Same codec setup as at start; the widget graph and paths found at start are reused.
     setupOutputs();
@@ -2045,12 +2114,13 @@ void IOAudioHDAController::restoreAfterWake() {
 
     // Levels chosen by the user, then the jack routing (re-read from scratch).
     if (splitOutputs) {
-        for (int i = 0; i < hda::kMaxOutputs; i++) if (groupEngine[i]) groupEngine[i]->restoreLevels();
+        for (int i = 0; i < hda::kMaxOutputs; i++) if (groupEngine[i]) { groupEngine[i]->resetIRQFallback(); groupEngine[i]->restoreLevels(); }
     } else {
+        engine->resetIRQFallback();
         engine->restoreLevels();
     }
     for (int g = 0; g < hda::kMaxInputs; g++) {
-        if (inputEngines[g]) inputEngines[g]->restoreLevels();
+        if (inputEngines[g]) { inputEngines[g]->resetIRQFallback(); inputEngines[g]->restoreLevels(); }
     }
     jackStateKnown = false;
     if (jackTimer) {
@@ -2096,6 +2166,7 @@ void IOAudioHDAController::setupPositionBuffer() {
 void IOAudioHDAController::enablePositionBuffer() {
     if (!registers || !posBusAddress || !posEntries) return;
     bzero(const_cast<uint32_t *>(posEntries), 4096);
+    for (uint32_t s = 0; s < kMaxStreams; s++) dpibSeenNonZero[s] = false;
     write32(hda::kRegDPUBASE, static_cast<uint32_t>(posBusAddress >> 32));
     write32(hda::kRegDPLBASE, (static_cast<uint32_t>(posBusAddress) & ~0x7Fu) | hda::kDPLBASEEnable);
     dpibEnabled = true;
@@ -2103,6 +2174,7 @@ void IOAudioHDAController::enablePositionBuffer() {
 
 void IOAudioHDAController::disablePositionBuffer() {
     dpibEnabled = false;
+    for (uint32_t s = 0; s < kMaxStreams; s++) dpibSeenNonZero[s] = false;
     if (registers) {
         write32(hda::kRegDPLBASE, 0);
         write32(hda::kRegDPUBASE, 0);
@@ -2123,7 +2195,11 @@ void IOAudioHDAController::releasePositionBuffer() {
 uint32_t IOAudioHDAController::readStreamPosition(uint32_t sdIndex) const {
     if (dpibEnabled && posEntries && sdIndex < kMaxStreams) {
         uint32_t dpib = OSSwapLittleToHostInt32(posEntries[sdIndex * 2u]);
-        if (dpib != 0) return dpib;
+        if (dpib != 0) {
+            dpibSeenNonZero[sdIndex] = true;
+            return dpib;
+        }
+        if (dpibSeenNonZero[sdIndex]) return 0;
     }
     uint32_t sd = hda::kRegSDBase + sdIndex * hda::kSDSize;
     return read32(sd + hda::kSDLPIB);
@@ -2231,9 +2307,11 @@ bool IOAudioHDAController::interruptFilter(OSObject *owner, IOFilterInterruptEve
         if (sts & hda::kSDSTSBCIS) {
             self->write8(sd + hda::kSDSTS, hda::kSDSTSBCIS);
             uint32_t lpib = self->readStreamPosition(s);
+            uint32_t seq = __atomic_load_n(&self->streamIrqSeq[s], __ATOMIC_RELAXED);
+            __atomic_store_n(&self->streamIrqSeq[s], seq + 1u, __ATOMIC_RELEASE);
             self->streamIrqRawNow[s] = now;
             self->streamIrqRawLpib[s] = lpib;
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            __atomic_store_n(&self->streamIrqSeq[s], seq + 2u, __ATOMIC_RELEASE);
             OSBitOrAtomic(bit, &self->streamIrqPendingMask);
             wakeWorkLoop = true;
         }
@@ -2252,9 +2330,18 @@ void IOAudioHDAController::interruptOccurred(OSObject *owner, IOInterruptEventSo
             if (!(pending & bit)) continue;
             pending &= ~bit;
             OSBitAndAtomic(~bit, &self->streamIrqPendingMask);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            uint64_t now = self->streamIrqRawNow[s];
-            uint32_t lpib = self->streamIrqRawLpib[s];
+            uint64_t now = 0;
+            uint32_t lpib = 0;
+            bool consistent = false;
+            for (int tries = 0; tries < 8; tries++) {
+                uint32_t s1 = __atomic_load_n(&self->streamIrqSeq[s], __ATOMIC_ACQUIRE);
+                if (s1 & 1u) continue;
+                now = self->streamIrqRawNow[s];
+                lpib = self->streamIrqRawLpib[s];
+                uint32_t s2 = __atomic_load_n(&self->streamIrqSeq[s], __ATOMIC_ACQUIRE);
+                if (s1 == s2) { consistent = true; break; }
+            }
+            if (!consistent) continue;
             IOAudioHDAEngine *eng = self->streamEngines[s];
             if (eng) eng->handleInterruptWrap(now, lpib);
         }
