@@ -1216,10 +1216,14 @@ void IOAudioHDAController::setConverterFormat(bool input, int group, uint16_t fo
 
 void IOAudioHDAController::setupOutputs() {
     for (int i = 0; i < hda::kMaxOutputs; i++) outputPinState[i] = -1;
+    // On Skylake..Comet Lake (Gen9) during DarkWake, graphics Power Well 2 is off
+    // so the Intel HDMI codec will not answer verbs; skip HDMI verbs until display wakes.
+    bool hdmiPowerOff = (displayPowerState() == 0);
     // Audio function group of each codec used to D0 once, then give it time to settle.
     uint32_t powered = 0;
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
+        if (hdmiPowerOff && outputKind[i] == hda::kKindHDMI) continue;
         const hda::Codec *codec = findCodec(outputPaths[i].codec);
         if (!codec || (powered & (1u << codec->address))) continue;
         sendVerb(codec->address, codec->audioGroup, hda::kVerbSetPowerState, 0, nullptr);
@@ -1228,6 +1232,7 @@ void IOAudioHDAController::setupOutputs() {
     if (powered) IOSleep(10);
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
+        if (hdmiPowerOff && outputKind[i] == hda::kKindHDMI) continue;
         bool digital = outputKind[i] == hda::kKindDigital || outputKind[i] == hda::kKindHDMI;
         uint16_t format = streamFormatFor(false, groupOf(i));
         configurePath(outputPaths[i], format, i == hda::kOutputHeadphones, digital);
@@ -2095,10 +2100,14 @@ void IOAudioHDAController::restoreAfterWake() {
     enablePositionBuffer();
     if (interruptSource) interruptSource->enable();
 
-    for (uint32_t c = 0; c < numCodecs; c++) {
-        if (!codecs[c]) continue;
-        uint32_t vnode = intelVendorNode(codecs[c]->vendorID);
-        if (vnode) showIntelDisplayPins(codecs[c]->address, vnode, nullptr, nullptr);
+    if (displayPowerState() != 0) {
+        for (uint32_t c = 0; c < numCodecs; c++) {
+            if (!codecs[c]) continue;
+            uint32_t vnode = intelVendorNode(codecs[c]->vendorID);
+            if (vnode) showIntelDisplayPins(codecs[c]->address, vnode, nullptr, nullptr);
+        }
+    } else {
+        LOG("wake: display power well 2 is off (DarkWake), deferring Intel HDMI codec setup");
     }
 
     // Same codec setup as at start; the widget graph and paths found at start are reused.
