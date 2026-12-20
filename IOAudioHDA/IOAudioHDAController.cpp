@@ -195,13 +195,16 @@ bool IOAudioHDAController::initHardware(IOService *provider) {
     return true;
 }
 
-// Names in the language given by iahda-lang=xx (fr, es, de, pt-BR, zh-Hans...), else English.
+// Names in the language given by iahda-lang=xx (boot-arg), else Info.plist IOAudioHDADefaultLanguage, else English.
 void IOAudioHDAController::chooseLanguage() {
     char code[16] = "";
     words = nullptr;
     if (PE_parse_boot_argn("iahda-lang", code, sizeof(code)) && code[0]) {
         words = hda::findWords(code);
         if (!words) LOG("iahda-lang=%s: unknown language, names stay in English", code);
+    } else if (OSString *plistLang = OSDynamicCast(OSString, getProperty("IOAudioHDADefaultLanguage"))) {
+        const char *cstr = plistLang->getCStringNoCopy();
+        if (cstr && cstr[0]) words = hda::findWords(cstr);
     }
     setProperty("IOAudioHDALanguage", lang().code);
     LOG("names in %s", lang().code);
