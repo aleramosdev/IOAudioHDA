@@ -226,7 +226,7 @@ bool IOAudioHDAEngine::initHardware(IOService *provider) {
 
     uint32_t pcmCaps = controller->getPCMCaps(input, group);
     hdaFormat = controller->streamFormatFor(input, group);
-    bool supports24 = (hdaFormat == hda::kFormat48k24Stereo) && ((pcmCaps & hda::kPCMBit24) != 0);
+    bool supports24 = controller->supports24Bit(input, group);
     bool supports16 = (pcmCaps & hda::kPCMBit16) != 0 || !supports24;
 
     currentSampleRate = kDefaultSampleRate;
@@ -362,6 +362,7 @@ IOReturn IOAudioHDAEngine::performAudioEngineStart() {
 
     uint32_t sd = controller->streamBase(input, group);
     uint32_t sdIdx = controller->streamIndex(input, group);
+    controller->resetStreamPositionTracking(sdIdx);
     if (irqActive) {
         controller->attachStreamInterrupt(sdIdx, this);
     }
@@ -397,9 +398,22 @@ IOReturn IOAudioHDAEngine::performFormatChange(IOAudioStream *audioStream,
                                                const IOAudioSampleRate *newSampleRate) {
     if (!audioStream || !newFormat) return kIOReturnBadArgument;
     if (newFormat->fNumChannels != kChannels) return kIOReturnBadArgument;
-    if (newFormat->fBitDepth != 16 && newFormat->fBitDepth != 24) return kIOReturnBadArgument;
+    const bool valid16 = (newFormat->fBitDepth == 16 && newFormat->fBitWidth == 16);
+    const bool valid24 = (newFormat->fBitDepth == 24 && newFormat->fBitWidth == 32);
+    if (!valid16 && !valid24) return kIOReturnBadArgument;
 
     UInt32 targetRate = newSampleRate ? newSampleRate->whole : currentSampleRate;
+    uint32_t caps = controller->getPCMCaps(input, group);
+    bool rateSupported = false;
+    for (uint32_t i = 0; i < hda::kNumSampleRateSpecs; i++) {
+        if (hda::kSampleRateSpecs[i].rate == targetRate) {
+            rateSupported = (caps & hda::kSampleRateSpecs[i].capBit) != 0;
+            break;
+        }
+    }
+    if (!rateSupported) return kIOReturnBadArgument;
+    if (valid24 && !controller->supports24Bit(input, group)) return kIOReturnBadArgument;
+
     uint16_t encoded = hda::encodeHDAFormat(targetRate, newFormat->fBitDepth, newFormat->fNumChannels);
     if (!encoded) return kIOReturnBadArgument;
 
@@ -465,13 +479,14 @@ void IOAudioHDAEngine::handleInterruptWrap(uint64_t now, uint32_t lpib) {
         nanoseconds_to_absolutetime(framesToNanos(frame, currentSampleRate), &elapsed);
     }
     AbsoluteTime stamp = (now > elapsed) ? (now - elapsed) : now;
-    if (lastWrapTime && stamp > lastWrapTime && (stamp - lastWrapTime) < minWrapIntervalAbs) {
+    if (lastWrapTime && (stamp <= lastWrapTime || (stamp - lastWrapTime) < minWrapIntervalAbs)) {
         return;
     }
     lastWrapTime = stamp;
     takeTimeStamp(true, &stamp);
     lastFrame = frame;
     irqWrapCount++;
+    irqMissStreak = 0;
 }
 
 void IOAudioHDAEngine::timerFired(OSObject *owner, IOTimerEventSource *sender) {
@@ -479,10 +494,11 @@ void IOAudioHDAEngine::timerFired(OSObject *owner, IOTimerEventSource *sender) {
     if (!self || !self->running) return;
     if (self->irqActive) {
         if (self->irqWrapCount > 0) return;
-        LOG("%s stream received no DMA interrupt, falling back to 5 ms timer",
-            self->input ? "input" : "output");
+        self->irqMissStreak++;
+        LOG("%s stream received no DMA interrupt (miss #%u), falling back to 5 ms timer",
+            self->input ? "input" : "output", static_cast<unsigned>(self->irqMissStreak));
         self->irqActive = false;
-        self->irqFallback = true;
+        if (self->irqMissStreak >= 2) self->irqFallback = true;
         UInt32 offset = safetyOffsetForRate(self->currentSampleRate, false, false, self->framesPerBuffer);
         if (self->input) self->setInputSampleOffset(offset);
         else             self->setSampleOffset(offset);

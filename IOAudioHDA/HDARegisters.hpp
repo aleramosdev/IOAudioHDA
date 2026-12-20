@@ -169,6 +169,7 @@ constexpr uint32_t kVerbSetConverterFormat = 0x2;
 constexpr uint32_t kVerbSetAmpGainMute     = 0x3;
 constexpr uint32_t kVerbSetProcCoef        = 0x4;  // Realtek vendor node 0x20
 constexpr uint32_t kVerbSetCoefIndex       = 0x5;
+constexpr uint32_t kVerbGetProcCoef        = 0xC00; // 12-bit verb for sendVerb()
 constexpr uint16_t kAmpOutput  = 1u << 15;
 constexpr uint16_t kAmpInput   = 1u << 14;
 constexpr uint16_t kAmpLeft    = 1u << 13;

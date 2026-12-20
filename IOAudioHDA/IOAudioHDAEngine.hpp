@@ -30,6 +30,7 @@ public:
     void notifyDataSource(SInt32 value);  // the controller switched the data source (jack change)
     OSString *getLocalUniqueID() override;
     void restoreLevels();             // re-applies the current volume and mute (after wake)
+    void resetIRQFallback() { irqFallback = false; irqMissStreak = 0; }
     void handleInterruptWrap(uint64_t now, uint32_t lpib);
 
     bool initHardware(IOService *provider) override;
@@ -74,6 +75,7 @@ private:
     bool running {false};
     bool irqActive {false};
     bool irqFallback {false};
+    uint32_t irqMissStreak {0};
     uint32_t irqWrapCount {0};
     SInt32 volume {0};
     bool muted {false};

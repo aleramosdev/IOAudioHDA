@@ -101,6 +101,8 @@ public:
     // the stream descriptor and to the converters, so the engine asks here and the codec setup
     // uses the same answer.
     uint16_t streamFormatFor(bool input, int group) const;
+    bool supports24Bit(bool input, int group) const;
+    void resetStreamPositionTracking(uint32_t sdIndex);
 
 private:
     uint16_t pciVendor {0};
@@ -198,6 +200,7 @@ private:
     uint64_t posBusAddress {0};
     volatile uint32_t *posEntries {nullptr};
     bool dpibEnabled {false};
+    mutable bool dpibSeenNonZero[kMaxStreams] {};
     void setupPositionBuffer();
     void enablePositionBuffer();
     void disablePositionBuffer();
@@ -207,9 +210,14 @@ private:
     uint32_t totalStreams {0};
     volatile uint32_t activeStreamIrqMask {0};
     volatile uint32_t streamIrqPendingMask {0};
+    volatile uint32_t streamIrqSeq[kMaxStreams] {};
     volatile uint64_t streamIrqRawNow[kMaxStreams] {};
     volatile uint32_t streamIrqRawLpib[kMaxStreams] {};
     IOAudioHDAEngine *streamEngines[kMaxStreams] {};
+    int8_t outputPinState[hda::kMaxOutputs] { -1, -1, -1, -1, -1, -1, -1, -1 };
+    uint8_t outputDebounce[hda::kMaxOutputs] {};
+    uint8_t micDebounce {0};
+    uint8_t extMicDebounce {0};
     void setupInterrupts();
     static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *sender);
     static void interruptOccurred(OSObject *owner, IOInterruptEventSource *sender, int count);
