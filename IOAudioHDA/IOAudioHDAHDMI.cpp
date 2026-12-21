@@ -646,8 +646,12 @@ void IOAudioHDAController::routeDisplayAudio() {
         Display *list; int &n;
         ~Release() { for (int i = 0; i < n; i++) if (list[i].framebuffer) list[i].framebuffer->release(); }
     } releaseDisplays { displays, count };
-    if (signature == displaySignature) return;
+    if (signature == displaySignature) {
+        syncHDMIDevices(count > 0);
+        return;
+    }
     displaySignature = signature;
+    syncHDMIDevices(count > 0);
     for (uint32_t c = 0; c < 16; c++) displayPortPins[c] = 0;
 
     char summary[512] = "";

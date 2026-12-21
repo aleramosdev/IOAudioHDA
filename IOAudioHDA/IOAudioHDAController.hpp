@@ -187,6 +187,7 @@ private:
     bool splitOutputs {false};          // one audio device per output (speakers, headphones, line out)
     IOAudioHDAEngine *groupEngine[hda::kMaxOutputs] {};
     bool hotplugHeadphones {false};     // Headphones device exists only while plugged
+    bool hotplugHDMI {false};           // HDMI devices exist only while a display with audio is connected
     uint32_t streamSlot[hda::kMaxOutputs] {};  // output stream descriptor used by each group
     int dacUser[hda::kMaxOutputs] { -1, -1, -1, -1, -1, -1, -1, -1 };  // group attached to each output's DAC
     VolumeNode inputVolumeNode[hda::kMaxInputs] {};
@@ -285,6 +286,7 @@ private:
     void pollJacks();
     void syncHeadphoneDevice();
     void syncExternalMicDevice();
+    void syncHDMIDevices(bool connected);
 
     // Graft onto macOS's IOAudioFamily, then create the audio devices
     IOTimerEventSource *familyTimer {nullptr};

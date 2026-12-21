@@ -468,10 +468,12 @@ bool IOAudioHDAController::createAudioDevices() {
         // speakers, headphones. When the headphone jack reports plugs, the Headphones device is
         // only added while headphones are plugged in (see syncHeadphoneDevice).
         hotplugHeadphones = outputPathValid[1] && outputPresence[1] && numMenuOutputs >= 2;
+        hotplugHDMI = outputPathValid[0] && numMenuOutputs >= 2;
         for (int k = 0; k < numMenuOutputs; k++) {
             int i = menuOrder[k];
             if (!outputPathValid[i]) continue;
             if (i == 1 && hotplugHeadphones) continue;
+            if (hotplugHDMI && outputKind[i] == hda::kKindHDMI) continue;
             IOAudioHDAEngine *outputEngine = new IOAudioHDAEngine;
             if (!outputEngine || !outputEngine->initWithController(this, false, i) ||
                 activateAudioEngine(outputEngine) != kIOReturnSuccess) {
@@ -1229,7 +1231,7 @@ void IOAudioHDAController::setupOutputs() {
         sendVerb(codec->address, codec->audioGroup, hda::kVerbSetPowerState, 0, nullptr);
         powered |= 1u << codec->address;
     }
-    if (powered) IOSleep(10);
+    if (powered) IOSleep(50);
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
         if (hdmiPowerOff && outputKind[i] == hda::kKindHDMI) continue;
@@ -1923,6 +1925,38 @@ void IOAudioHDAController::syncHeadphoneDevice() {
     }
 }
 
+void IOAudioHDAController::syncHDMIDevices(bool connected) {
+    if (!splitOutputs || !hotplugHDMI) return;
+    for (int k = 0; k < numMenuOutputs; k++) {
+        int i = menuOrder[k];
+        if (!outputPathValid[i] || outputKind[i] != hda::kKindHDMI) continue;
+        IOAudioHDAEngine *hdmi = groupEngine[i];
+        if (connected && !hdmi) {
+            hdmi = new IOAudioHDAEngine;
+            if (!hdmi || !hdmi->initWithController(this, false, i) ||
+                activateAudioEngine(hdmi) != kIOReturnSuccess) {
+                LOG("cannot create the %s device", outputName(i));
+                OSSafeReleaseNULL(hdmi);
+                continue;
+            }
+            groupEngine[i] = hdmi;
+            setProperty("IOAudioHDAHDMIDevice", true);
+            LOG("display connected: %s device added", outputName(i));
+        } else if (!connected && hdmi) {
+            groupEngine[i] = nullptr;
+            hdmi->stopAudioEngine();
+            if (audioEngines) {
+                unsigned int index = audioEngines->getNextIndexOfObject(hdmi, 0);
+                if (index != static_cast<unsigned int>(-1)) audioEngines->removeObject(index);
+            }
+            hdmi->terminate();
+            hdmi->release();
+            setProperty("IOAudioHDAHDMIDevice", false);
+            LOG("display disconnected: %s device removed", outputName(i));
+        }
+    }
+}
+
 void IOAudioHDAController::syncExternalMicDevice() {
     if (!splitInputs || !hotplugExternalMic || !inputPathValid[1]) return;
     bool wanted = externalMicPlugged;
@@ -2097,6 +2131,9 @@ void IOAudioHDAController::restoreAfterWake() {
         setState("wake-reset-failed");
         return;
     }
+    // Realtek ALC295/ALC2xx codecs need settling time after S3 power loss before
+    // AFG D0 and Class-D speaker amplifier EAPD verbs reliably latch.
+    IOSleep(50);
     enablePositionBuffer();
     if (interruptSource) interruptSource->enable();
 
@@ -2115,6 +2152,25 @@ void IOAudioHDAController::restoreAfterWake() {
     for (int i = 0; i < hda::kMaxOutputs; i++) dacUser[i] = -1;   // the engines re-attach when they resume
     if (splitOutputs) applySplitRoute();
     else              applyOutputRoute(activeOutput);
+
+    // Re-assert speaker EAPD + PinControl + unmute after settling (fixes silent
+    // internal speakers on Dell Realtek ALC295 after S3 wake).
+    if (outputPathValid[0] && outputPinState[0] == 1) {
+        const hda::OutputPath &spk = outputPaths[0];
+        const hda::Codec *codec = findCodec(spk.codec);
+        const hda::Widget *pin = codec ? findWidget(codec, spk.pin) : nullptr;
+        if (codec && pin) {
+            IOSleep(20);
+            setPowerD0(codec, pin);
+            if (pin->pinCaps & hda::kPinCapsEAPD) {
+                sendVerb(spk.codec, spk.pin, hda::kVerbSetEAPD, hda::kEAPDEnable, nullptr);
+                IOSleep(10);
+            }
+            sendVerb(spk.codec, spk.pin, hda::kVerbSetPinControl, hda::kPinControlOut, nullptr);
+            if (pin->caps & hda::kWidgetCapsOutAmp) unmuteOutputAmp(codec, pin);
+            LOG("wake: speaker EAPD + pin 0x%02x re-asserted", spk.pin);
+        }
+    }
     for (int g = 0; g < hda::kMaxInputs; g++) {
         if (inputPathValid[g] && (g == 0 || splitInputs)) setupInput(g);
     }
