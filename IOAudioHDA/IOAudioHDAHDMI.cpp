@@ -793,13 +793,15 @@ bool IOAudioHDAController::waitForIntelGraphics() {
         int power = displayPowerState();           // -1 not Gen9 or no answer, 0 off, 1 on
         if (power >= 0) {
             bool display = hasDisplayWithAudio();
+            bool external = display || hasExternalIntelDisplay();
             uint32_t since = familyWaitTicks - framebufferTick;
-            if (!display && since < 10) return true;
+            if (!display && external && since < 10) return true;
             if (display && power == 0 && since < 20) return true;
             char note[96];
-            if (!display)      snprintf(note, sizeof(note), "no display with audio after %u s, started anyway", since);
+            if (!external)       snprintf(note, sizeof(note), "no external display after %u s, started immediately", since);
+            else if (!display)   snprintf(note, sizeof(note), "no display with audio after %u s, started anyway", since);
             else if (power == 0) snprintf(note, sizeof(note), "power well 2 still off after %u s, started anyway", since);
-            else               snprintf(note, sizeof(note), "display with audio, power well 2 on after %u s", since);
+            else                 snprintf(note, sizeof(note), "display with audio, power well 2 on after %u s", since);
             setProperty("IOAudioHDADisplayPowerWait", note);
             LOG("display power wait: %s", note);
         }
@@ -918,6 +920,43 @@ bool IOAudioHDAController::hasDisplayWithAudio() {
     }
     iterator->release();
     return found;
+}
+
+// True if any non-internal (non-eDP/LVDS) Intel framebuffer has an active display pipe.
+// Avoids a 10 s cold-boot stall on laptops when only the internal eDP panel is attached.
+bool IOAudioHDAController::hasExternalIntelDisplay() {
+    OSDictionary *match = IOService::serviceMatching("AppleIntelFramebuffer");
+    if (!match) return true;
+    OSIterator *iterator = IOService::getMatchingServices(match);
+    match->release();
+    if (!iterator) return true;
+    bool sawAny = false;
+    bool found = false;
+    while (OSObject *object = iterator->getNextObject()) {
+        IOService *framebuffer = OSDynamicCast(IOService, object);
+        if (!framebuffer) continue;
+        sawAny = true;
+        OSData *conn = OSDynamicCast(OSData, framebuffer->getProperty("connector-type"));
+        if (conn && conn->getLength() >= 4) {
+            const uint8_t *c = static_cast<const uint8_t *>(conn->getBytesNoCopy());
+            uint32_t ctype = static_cast<uint32_t>(c[0]) | (static_cast<uint32_t>(c[1]) << 8) |
+                             (static_cast<uint32_t>(c[2]) << 16) | (static_cast<uint32_t>(c[3]) << 24);
+            if (ctype == 0x00000002u) continue;    // internal LVDS/eDP panel never carries HDMI/DP audio
+        }
+        OSData *pipe = OSDynamicCast(OSData, framebuffer->getProperty("AAPL,DisplayPipe"));
+        if (!pipe || pipe->getLength() < 2) {
+            found = true;                          // conservative fallback if property is absent
+            break;
+        }
+        const uint8_t *p = static_cast<const uint8_t *>(pipe->getBytesNoCopy());
+        uint16_t pipeId = static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(p[1] << 8);
+        if (pipeId != 0xFFFFu) {
+            found = true;
+            break;
+        }
+    }
+    iterator->release();
+    return sawAny ? found : true;
 }
 
 // Power well 2 of Skylake to Comet Lake (Gen9) graphics, read only. The four request registers

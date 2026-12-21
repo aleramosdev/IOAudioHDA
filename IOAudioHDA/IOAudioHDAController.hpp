@@ -248,6 +248,7 @@ private:
     uint32_t radeonDisplayCount();
     static IOPCIDevice *findIntelGraphics();
     static bool hasDisplayWithAudio();
+    static bool hasExternalIntelDisplay();
     int displayPowerState();
     static bool hasIntelGraphics();
     static bool hasIntelFramebuffer();
