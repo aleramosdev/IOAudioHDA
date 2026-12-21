@@ -402,10 +402,12 @@ bool IOAudioHDAController::createAudioDevices() {
         // speakers, headphones. When the headphone jack reports plugs, the Headphones device is
         // only added while headphones are plugged in (see syncHeadphoneDevice).
         hotplugHeadphones = outputPathValid[1] && outputPresence[1] && numMenuOutputs >= 2;
+        hotplugHDMI = outputPathValid[0] && numMenuOutputs >= 2;
         for (int k = 0; k < numMenuOutputs; k++) {
             int i = menuOrder[k];
             if (!outputPathValid[i]) continue;
             if (i == 1 && hotplugHeadphones) continue;
+            if (hotplugHDMI && outputKind[i] == hda::kKindHDMI) continue;
             IOAudioHDAEngine *outputEngine = new IOAudioHDAEngine;
             if (!outputEngine || !outputEngine->initWithController(this, false, i) ||
                 activateAudioEngine(outputEngine) != kIOReturnSuccess) {
@@ -1019,10 +1021,14 @@ uint16_t IOAudioHDAController::streamFormatFor(bool input, int group) const {
 }
 
 void IOAudioHDAController::setupOutputs() {
+    // On Skylake..Comet Lake (Gen9) during DarkWake, graphics Power Well 2 is off
+    // so the Intel HDMI codec will not answer verbs; skip HDMI verbs until display wakes.
+    bool hdmiPowerOff = (displayPowerState() == 0);
     // Audio function group of each codec used to D0 once, then give it time to settle.
     uint32_t powered = 0;
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
+        if (hdmiPowerOff && outputKind[i] == hda::kKindHDMI) continue;
         const hda::Codec *codec = findCodec(outputPaths[i].codec);
         if (!codec || (powered & (1u << codec->address))) continue;
         sendVerb(codec->address, codec->audioGroup, hda::kVerbSetPowerState, 0, nullptr);
@@ -1031,6 +1037,7 @@ void IOAudioHDAController::setupOutputs() {
     if (powered) IOSleep(10);
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
+        if (hdmiPowerOff && outputKind[i] == hda::kKindHDMI) continue;
         bool digital = outputKind[i] == hda::kKindDigital || outputKind[i] == hda::kKindHDMI;
         uint16_t format = streamFormatFor(false, groupOf(i));
         configurePath(outputPaths[i], format, i == hda::kOutputHeadphones, digital);
@@ -1684,6 +1691,37 @@ void IOAudioHDAController::syncHeadphoneDevice() {
     }
 }
 
+void IOAudioHDAController::syncHDMIDevices(bool connected) {
+    if (!splitOutputs || !hotplugHDMI) return;
+    for (int i = 0; i < hda::kMaxOutputs; i++) {
+        if (!outputPathValid[i] || outputKind[i] != hda::kKindHDMI) continue;
+        IOAudioHDAEngine *hdmi = groupEngine[i];
+        if (connected && !hdmi) {
+            hdmi = new IOAudioHDAEngine;
+            if (!hdmi || !hdmi->initWithController(this, false, i) ||
+                activateAudioEngine(hdmi) != kIOReturnSuccess) {
+                LOG("cannot create the %s device", outputName(i));
+                OSSafeReleaseNULL(hdmi);
+                continue;
+            }
+            groupEngine[i] = hdmi;
+            setProperty("IOAudioHDAHDMIDevice", true);
+            LOG("display connected: %s device added", outputName(i));
+        } else if (!connected && hdmi) {
+            groupEngine[i] = nullptr;
+            hdmi->stopAudioEngine();
+            if (audioEngines) {
+                unsigned int index = audioEngines->getNextIndexOfObject(hdmi, 0);
+                if (index != static_cast<unsigned int>(-1)) audioEngines->removeObject(index);
+            }
+            hdmi->terminate();
+            hdmi->release();
+            setProperty("IOAudioHDAHDMIDevice", false);
+            LOG("display disconnected: %s device removed", outputName(i));
+        }
+    }
+}
+
 void IOAudioHDAController::pollJacks() {
     bool changed = !jackStateKnown;
     for (int i = 1; i <= 2; i++) {               // headphones, line out
@@ -1820,7 +1858,8 @@ void IOAudioHDAController::restoreAfterWake() {
     }
     if (displayTimer) {
         displaySignature = 0;           // the codec forgot its device selection: route again
-        routeDisplayAudio();
+        if (displayPowerState() != 0) routeDisplayAudio();
+        else LOG("wake: display power well 2 is off (DarkWake), deferring HDMI routing");
         displayTimer->setTimeoutMS(1000);
     }
 
