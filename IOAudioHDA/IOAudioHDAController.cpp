@@ -28,6 +28,15 @@ namespace {
 constexpr uint32_t kMaxFunctionGroups = 8;
 constexpr uint32_t kMaxFailedNodes    = 4;  // consecutive silent nodes before giving up on a codec
 
+// Dell machines with the Realtek ALC295 (codec 0x10ec0295, Dell subsystem
+// vendor 0x1028) are the only ones the S3-wake speaker fix in
+// restoreAfterWake()/setupOutputs() targets: their external Class-D
+// amplifier needs extra settle time after power loss. Every other codec
+// keeps the original timing and verb sequence.
+bool isDellALC295(const hda::Codec *codec) {
+    return codec && codec->vendorID == 0x10ec0295 && (codec->subsystemID >> 16) == 0x1028;
+}
+
 // AMD HDA-function PCI IDs for Radeon families with native macOS graphics
 // support. These are the audio-function IDs, not the GPU-function IDs.
 bool isNativeRadeonGPUAudio(uint16_t deviceID) {
@@ -1020,15 +1029,19 @@ uint16_t IOAudioHDAController::streamFormatFor(bool input, int group) const {
 
 void IOAudioHDAController::setupOutputs() {
     // Audio function group of each codec used to D0 once, then give it time to settle.
+    // Only the Dell ALC295 gets the longer 50 ms settle (see isDellALC295);
+    // every other codec keeps the original 10 ms.
     uint32_t powered = 0;
+    bool dellALC295 = false;
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
         const hda::Codec *codec = findCodec(outputPaths[i].codec);
         if (!codec || (powered & (1u << codec->address))) continue;
+        if (isDellALC295(codec)) dellALC295 = true;
         sendVerb(codec->address, codec->audioGroup, hda::kVerbSetPowerState, 0, nullptr);
         powered |= 1u << codec->address;
     }
-    if (powered) IOSleep(50);
+    if (powered) IOSleep(dellALC295 ? 50 : 10);
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
         bool digital = outputKind[i] == hda::kKindDigital || outputKind[i] == hda::kKindHDMI;
@@ -1794,9 +1807,13 @@ void IOAudioHDAController::restoreAfterWake() {
         setState("wake-reset-failed");
         return;
     }
-    // Realtek ALC295/ALC2xx codecs need settling time after S3 power loss before
-    // AFG D0 and Class-D speaker amplifier EAPD verbs reliably latch.
-    IOSleep(50);
+    // Only Dell ALC295 machines (codec 0x10ec0295, Dell subsystem vendor
+    // 0x1028) need settling time after S3 power loss before AFG D0 and
+    // Class-D speaker amplifier EAPD verbs reliably latch; other codecs
+    // are untouched.
+    const hda::Codec *speakerCodec = outputPathValid[0] ? findCodec(outputPaths[0].codec) : nullptr;
+    bool dellALC295 = isDellALC295(speakerCodec);
+    if (dellALC295) IOSleep(50);
 
     // Same codec setup as at start; the widget graph and paths found at start are reused.
     setupOutputs();
@@ -1807,7 +1824,7 @@ void IOAudioHDAController::restoreAfterWake() {
     // Re-assert speaker EAPD + PinControl + unmute after settling (fixes silent
     // internal speakers on Dell Realtek ALC295 after S3 wake).
     bool headphonesIn = outputPathValid[1] && outputPresence[1] && outputPlugged[1];
-    if (outputPathValid[0] && !headphonesIn && (splitOutputs || activeOutput == 0)) {
+    if (dellALC295 && outputPathValid[0] && !headphonesIn && (splitOutputs || activeOutput == 0)) {
         const hda::OutputPath &spk = outputPaths[0];
         const hda::Codec *codec = findCodec(spk.codec);
         const hda::Widget *pin = codec ? findWidget(codec, spk.pin) : nullptr;
