@@ -72,16 +72,22 @@ bool IOAudioHDAEngine::allocateDMA() {
     // One physically contiguous buffer below 4 GB: BDL page, then the samples.
     const UInt32 dmaSize = kSampleOffsetInDMA + bufferSize;
     dmaBuffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-                    kIODirectionInOut | kIOMemoryPhysicallyContiguous, dmaSize, 0x00000000FFFFF000ULL);
+                    kIODirectionInOut | kIOMemoryHostPhysicallyContiguous | kIOMemoryMapperNone, dmaSize, 0x00000000FFFFF000ULL);
     if (!dmaBuffer) {
         LOG("cannot allocate the DMA buffer");
         return false;
     }
+    if (dmaBuffer->prepare() != kIOReturnSuccess) {
+        LOG("cannot prepare the DMA buffer");
+        OSSafeReleaseNULL(dmaBuffer);
+        return false;
+    }
     bzero(dmaBuffer->getBytesNoCopy(), dmaSize);
 
-    // Bus address through IODMACommand, so it is also right when VT-d is active.
+    // Bus address through IODMACommand using the device's AppleVTD IOMapper (when VT-d is active).
+    IOMapper *mapper = controller ? controller->getDMAMapper() : nullptr;
     dmaCommand = IODMACommand::withSpecification(kIODMACommandOutputHost64, 32, 0,
-                                                 IODMACommand::kMapped, 0, 1);
+                                                 IODMACommand::kMapped, 0, 1, mapper);
     if (!dmaCommand || dmaCommand->setMemoryDescriptor(dmaBuffer) != kIOReturnSuccess) {
         LOG("cannot prepare the DMA command");
         return false;
@@ -117,7 +123,10 @@ void IOAudioHDAEngine::releaseDMA() {
         dmaCommand->clearMemoryDescriptor();
         OSSafeReleaseNULL(dmaCommand);
     }
-    OSSafeReleaseNULL(dmaBuffer);
+    if (dmaBuffer) {
+        dmaBuffer->complete();
+        OSSafeReleaseNULL(dmaBuffer);
+    }
     sampleBuffer = nullptr;
 }
 

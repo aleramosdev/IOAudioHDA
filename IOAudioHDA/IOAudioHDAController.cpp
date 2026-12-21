@@ -174,6 +174,21 @@ bool IOAudioHDAController::initHardware(IOService *provider) {
     }
     pciDevice->retain();
 
+    // Opt in to per-device AppleVTD IOMMU mapping before opening the PCI device.
+    // Falls back cleanly to system mapper or direct DMA when VT-d is disabled.
+    setProperty("IOPCIUseDeviceMapper", kOSBooleanTrue);
+    pciOpened = pciDevice->open(this);
+    dmaMapper = IOMapper::copyMapperForDevice(pciDevice);
+    const char *mapperMode = "device";
+    if (!dmaMapper) {
+        IOMapper::checkForSystemMapper();
+        dmaMapper = IOMapper::gSystem;
+        if (dmaMapper) dmaMapper->retain();
+        mapperMode = dmaMapper ? "system" : "direct";
+    }
+    setProperty("IOAudioHDADMAMapper", mapperMode);
+    LOG("DMA mapper: %s (pciOpen=%d)", mapperMode, pciOpened ? 1 : 0);
+
     verbLock = IOLockAlloc();
     if (!verbLock) return false;
 
@@ -504,6 +519,11 @@ void IOAudioHDAController::free() {
     }
     registers = nullptr;
     OSSafeReleaseNULL(registerMap);
+    OSSafeReleaseNULL(dmaMapper);
+    if (pciOpened && pciDevice) {
+        pciDevice->close(this);
+        pciOpened = false;
+    }
     OSSafeReleaseNULL(pciDevice);
     super::free();
 }

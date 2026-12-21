@@ -18,6 +18,7 @@
 #include "IOAudioDevice.h"
 #include "HDAOutputPlan.hpp"
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMapper.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -84,6 +85,7 @@ public:
 private:
     uint16_t pciVendor {0};
     uint32_t outputStream {0};          // register offset of output stream descriptor 0
+    IOMapper *getDMAMapper() const { return dmaMapper; }
     uint32_t inputStream {0};           // register offset of input stream descriptor 0
     hda::InputPath inputPath {};
     bool inputPathValid {false};
@@ -173,6 +175,8 @@ private:
     IOTimerEventSource *jackTimer {nullptr};
 
     IOPCIDevice *pciDevice {nullptr};
+    IOMapper *dmaMapper {nullptr};
+    bool pciOpened {false};
     IOMemoryMap *registerMap {nullptr};
     volatile uint8_t *registers {nullptr};
     IOLock *verbLock {nullptr};
