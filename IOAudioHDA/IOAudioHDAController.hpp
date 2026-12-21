@@ -39,6 +39,7 @@ public:
     IOReturn performPowerStateChange(IOAudioDevicePowerState oldPowerState,
                                      IOAudioDevicePowerState newPowerState,
                                      UInt32 *microsecondsUntilComplete) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
     void stop(IOService *provider) override;
     void free() override;
 

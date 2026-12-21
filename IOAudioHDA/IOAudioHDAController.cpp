@@ -1738,6 +1738,16 @@ IOReturn IOAudioHDAController::performPowerStateChange(IOAudioDevicePowerState o
     return result;
 }
 
+// Restart and shutdown: macOS tells the power-managed drivers here. The outputs are quieted now,
+// while the codec still has power, so that nothing pops in the speakers when it loses it.
+void IOAudioHDAController::systemWillShutdown(IOOptionBits specifier) {
+    if (jackTimer) jackTimer->cancelTimeout();
+    if (displayTimer) displayTimer->cancelTimeout();
+    quietOutputs();
+    LOG("system %s", specifier == kIOMessageSystemWillRestart ? "restart" : "shutdown");
+    super::systemWillShutdown(specifier);
+}
+
 // Before the power goes (sleep, shutdown, restart): the amplifiers are muted first, then the
 // speaker amplifier (EAPD) and the pins are turned off, so that nothing is playing or amplified
 // when the codec loses power: that moment pops in the speakers otherwise. Digital outputs
