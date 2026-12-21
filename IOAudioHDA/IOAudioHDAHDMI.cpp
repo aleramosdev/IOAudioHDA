@@ -79,6 +79,31 @@ int IOAudioHDAController::detectDigitalSinks(hda::DigitalSink *sinks) {
     // An Intel display codec only plays through the Intel graphics: without an Intel framebuffer
     // (displays on another graphics card), it gets no output.
     bool intelDisplays = hasIntelFramebuffer();
+    // Radeon with two or more displays already lit: one output per display, named after it, so
+    // each can be chosen in Sound settings. It needs a stream descriptor each; with fewer, or
+    // with a single display, the one output on every pin stays as it was.
+    if (pciVendor == 0x1002) {
+        hda::DigitalSink found[hda::kMaxSinks];
+        int displays = findRadeonDisplays(found, 4);   // routeDisplayAudio follows four displays
+        uint32_t streams = (read16(hda::kRegGCAP) >> 12) & 0xF;
+        if (displays >= 2 && static_cast<uint32_t>(displays) <= streams) {
+            numMirrorPins = 0;
+            // The displays the graphics driver lists replace what the pins announced: the codec
+            // gives AMD displays no name, and a lit display may not be announced on its pin.
+            for (int i = 0; i < displays; i++) {
+                sinks[i].codec = found[i].codec;
+                sinks[i].pin = found[i].pin;
+                sinks[i].displayPort = found[i].displayPort;
+                strlcpy(sinks[i].name, found[i].name, sizeof(sinks[i].name));
+                char item[128];
+                snprintf(item, sizeof(item), "%scodec %u pin 0x%02x: %s (%s, one output per display)",
+                         summary[0] ? "; " : "", sinks[i].codec, sinks[i].pin, sinks[i].name,
+                         sinks[i].displayPort ? "DisplayPort" : "HDMI");
+                strlcat(summary, item, sizeof(summary));
+            }
+            count = displays;
+        }
+    }
     if (!count) {
         int declared = 0;
         for (uint32_t c = 0; c < numCodecs; c++) {
@@ -494,10 +519,68 @@ int IOAudioHDAController::findMonitorNames(char *out, size_t size, int *displays
     return named;
 }
 
+// Radeon only. One entry per display on this graphics card: the codec pin of its connector (the
+// framebuffer's audio-codec-info, as routeDisplayAudio reads it), DisplayPort or HDMI, and the
+// display's own name from its EDID. Returns the number of displays found.
+int IOAudioHDAController::findRadeonDisplays(hda::DigitalSink *out, int max) {
+    int count = 0;
+    OSDictionary *match = IOService::serviceMatching("IOFramebuffer");
+    if (!match) return 0;
+    OSIterator *iterator = IOService::getMatchingServices(match);
+    match->release();
+    if (!iterator) return 0;
+    while (OSObject *object = iterator->getNextObject()) {
+        IOService *framebuffer = OSDynamicCast(IOService, object);
+        if (!framebuffer || !sameGraphics(framebuffer) || count >= max) continue;
+        OSData *info = OSDynamicCast(OSData, framebuffer->getProperty("audio-codec-info"));
+        if (!info || info->getLength() < 3) continue;
+        const uint8_t *bytes = static_cast<const uint8_t *>(info->getBytesNoCopy());
+        if (!bytes[0] && !bytes[1] && !bytes[2]) continue;
+        if (!amdFramebufferHasDisplay(framebuffer)) continue;
+
+        // The codec that has this pin: the one the framebuffer names, else the first AMD codec with it.
+        const hda::Codec *codec = findCodec(bytes[0]);
+        if (!codec || (codec->vendorID >> 16) != 0x1002 || !findWidget(codec, bytes[2])) {
+            codec = nullptr;
+            for (uint32_t c = 0; c < numCodecs && !codec; c++) {
+                if ((codecs[c]->vendorID >> 16) == 0x1002 && findWidget(codecs[c], bytes[2])) codec = codecs[c];
+            }
+        }
+        const hda::Widget *pin = codec ? findWidget(codec, bytes[2]) : nullptr;
+        if (!pin || !hda::isOutputPin(pin)) continue;
+        bool duplicate = false;
+        for (int i = 0; i < count && !duplicate; i++) duplicate = out[i].codec == codec->address && out[i].pin == pin->node;
+        if (duplicate) continue;
+
+        uint32_t connector = 0;
+        OSData *type = OSDynamicCast(OSData, framebuffer->getProperty("connector-type"));
+        if (type && type->getLength() >= 4) memcpy(&connector, type->getBytesNoCopy(), sizeof(connector));
+        hda::DigitalSink &sink = out[count];
+        sink.codec = static_cast<uint8_t>(codec->address);
+        sink.pin = pin->node;
+        sink.displayPort = connector == 0x400;
+        sink.name[0] = 0;
+        OSObject *property = framebuffer->copyProperty("IODisplayEDID", gIOServicePlane, kIORegistryIterateRecursively);
+        OSData *edid = OSDynamicCast(OSData, property);
+        if (!edid || !edidMonitorName(static_cast<const uint8_t *>(edid->getBytesNoCopy()), edid->getLength(),
+                                      sink.name, sizeof(sink.name))) {
+            sink.name[0] = 0;
+        }
+        if (property) property->release();
+        if (!sink.name[0]) strlcpy(sink.name, sink.displayPort ? "DisplayPort" : "HDMI", sizeof(sink.name));
+        count++;
+    }
+    iterator->release();
+    return count;
+}
+
 // A Radeon display is named after its EDID once it is known: the HDMI output takes the name
 // of the monitor, in Sound settings and in Audio MIDI Setup.
 void IOAudioHDAController::refreshMonitorName() {
     if (pciVendor != 0x1002) return;
+    int hdmiOutputs = 0;
+    for (int i = 0; i < hda::kMaxOutputs; i++) if (outputPathValid[i] && outputKind[i] == hda::kKindHDMI) hdmiOutputs++;
+    if (hdmiOutputs > 1) return;   // one output per display: each already has its own name
     char name[hda::kNameSize] = "";
     int seen = 0;
     int named = findMonitorNames(name, sizeof(name), &seen);
@@ -731,6 +814,65 @@ bool IOAudioHDAController::waitForIntelGraphics() {
     else       snprintf(text, sizeof(text), "no Intel framebuffer after %u s", waited);
     setProperty("IOAudioHDAGraphicsWait", text);
     LOG("graphics wait: %s", text);
+    return false;
+}
+
+// Radeon: the displays of this graphics card that are lit and take audio. Read before the
+// controller is started (pciVendor is not set yet), so the card is told by its PCI parent.
+uint32_t IOAudioHDAController::radeonDisplayCount() {
+    uint32_t count = 0;
+    OSDictionary *match = IOService::serviceMatching("IOFramebuffer");
+    if (!match) return 0;
+    OSIterator *iterator = IOService::getMatchingServices(match);
+    match->release();
+    if (!iterator) return 0;
+    while (OSObject *object = iterator->getNextObject()) {
+        IOService *framebuffer = OSDynamicCast(IOService, object);
+        if (!framebuffer) continue;
+        IOService *provider = framebuffer;
+        IOPCIDevice *gpu = nullptr;
+        for (int depth = 0; depth < 10 && provider && !gpu; depth++) {
+            gpu = OSDynamicCast(IOPCIDevice, provider);
+            provider = provider->getProvider();
+        }
+        if (!gpu || gpu->configRead16(kIOPCIConfigVendorID) != 0x1002 || gpu->getProvider() != pciDevice->getProvider()) continue;
+        OSData *info = OSDynamicCast(OSData, framebuffer->getProperty("audio-codec-info"));
+        if (!info || info->getLength() < 3) continue;
+        const uint8_t *bytes = static_cast<const uint8_t *>(info->getBytesNoCopy());
+        if (!bytes[0] && !bytes[1] && !bytes[2]) continue;
+        if (amdFramebufferHasDisplay(framebuffer)) count++;
+    }
+    iterator->release();
+    return count;
+}
+
+// True while the start waits. A Radeon controller waits until at least one display is lit and
+// the number of displays has not changed for 3 s, or 12 s in all. Published as
+// IOAudioHDARadeonWait. Other controllers do not wait.
+bool IOAudioHDAController::waitForRadeonDisplays() {
+    if (radeonWaitDone) return false;
+    if (!pciDevice || pciDevice->configRead16(kIOPCIConfigVendorID) != 0x1002) {
+        radeonWaitDone = true;
+        return false;
+    }
+    if (!radeonWaitStart) {
+        radeonWaitStart = familyWaitTicks;
+        radeonChangeTick = familyWaitTicks;
+    }
+    uint32_t lit = radeonDisplayCount();
+    if (lit != radeonLit) {
+        radeonLit = lit;
+        radeonChangeTick = familyWaitTicks;
+    }
+    uint32_t waited = familyWaitTicks - radeonWaitStart;
+    bool settled = radeonLit && familyWaitTicks >= radeonChangeTick + 3;
+    if (!settled && waited < 12) return true;
+    radeonWaitDone = true;
+    char text[96];
+    snprintf(text, sizeof(text), "%u display%s lit after %u s%s", radeonLit, radeonLit == 1 ? "" : "s", waited,
+             settled ? "" : " (gave up waiting)");
+    setProperty("IOAudioHDARadeonWait", text);
+    LOG("Radeon wait: %s", text);
     return false;
 }
 

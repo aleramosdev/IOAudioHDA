@@ -2389,7 +2389,7 @@ void IOAudioHDAController::familyTimerFired(OSObject *owner, IOTimerEventSource 
     int graft = self->graftAppleFamily();
     if (graft > 0) {
         self->setProperty("IOAudioHDAFamily", "macOS IOAudioFamily (grafted)");
-        if (self->waitForIntelGraphics()) {
+        if (self->waitForIntelGraphics() || self->waitForRadeonDisplays()) {
             sender->setTimeoutMS(1000);
             return;
         }

@@ -161,6 +161,7 @@ private:
     char monitorName[hda::kNameSize] {};              // Radeon: the display's name from its EDID
     bool monitorMissing {false};                      // a display is there but no name was found
     int findMonitorNames(char *out, size_t size, int *displaysSeen);
+    int findRadeonDisplays(hda::DigitalSink *out, int max);
     void refreshMonitorName();
     const hda::OutputPath *hdmiPathForPin(uint32_t codec, uint32_t pin) const;
     char digitalTag[32] {};                           // PCI location when the controller has digital outputs only
@@ -298,6 +299,14 @@ private:
     uint32_t framebufferTick {0};
     bool graphicsWaitDone {false};
     bool waitForIntelGraphics();
+    // Radeon: one output per display needs the displays lit before the outputs are planned. The
+    // start waits until the number of displays stops changing (at most 12 s).
+    uint32_t radeonWaitStart {0};
+    uint32_t radeonLit {0};
+    uint32_t radeonChangeTick {0};
+    bool radeonWaitDone {false};
+    bool waitForRadeonDisplays();
+    uint32_t radeonDisplayCount();
     static IOPCIDevice *findIntelGraphics();
     static bool hasDisplayWithAudio();
     int displayPowerState();
