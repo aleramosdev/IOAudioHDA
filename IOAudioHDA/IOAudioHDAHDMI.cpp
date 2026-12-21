@@ -607,6 +607,9 @@ void IOAudioHDAController::refreshMonitorName() {
 }
 
 void IOAudioHDAController::routeDisplayAudio() {
+    // On Intel Gen9 (Skylake..Comet Lake), Power Well 2 is off during DarkWake/early wake:
+    // sending verbs to the Intel HDMI codec while unpowered can wedge ICISBusy for all codecs.
+    if (displayPowerState() == 0) return;
     refreshMonitorName();
     struct Display { uint8_t codec, pipe, port; bool displayPort; IOService *framebuffer; };
     Display displays[4] {};

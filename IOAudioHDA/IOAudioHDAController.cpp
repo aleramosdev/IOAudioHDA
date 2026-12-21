@@ -571,6 +571,15 @@ bool IOAudioHDAController::sendCommand(uint32_t command, uint32_t *response) {
         IODelay(10);
     }
 
+    // Recover if a previous unresponsive codec (e.g. unpowered HDMI) left ICISBusy stuck.
+    if (wait > 1000) {
+        write16(hda::kRegICIS, 0);
+        IODelay(20);
+        write16(hda::kRegICIS, hda::kICISValid);
+        IODelay(10);
+        wait = 0;
+    }
+
     if (wait <= 1000) {
         write16(hda::kRegICIS, hda::kICISValid); // clear previous response
         write32(hda::kRegICOI, command);
@@ -583,6 +592,10 @@ bool IOAudioHDAController::sendCommand(uint32_t command, uint32_t *response) {
                 ok = true;
                 break;
             }
+            IODelay(10);
+        }
+        if (!ok) {
+            write16(hda::kRegICIS, 0);
             IODelay(10);
         }
     }
