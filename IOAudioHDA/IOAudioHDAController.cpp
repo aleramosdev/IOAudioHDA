@@ -474,6 +474,7 @@ bool IOAudioHDAController::startHardware() {
     }
     if (splitOutputs) applySplitRoute();
     else              applyOutputRoute(autoOutput());
+    publishCodecDiag("IOAudioHDABootRegs");
 
     return true;   // ready: the audio devices can be created
 }
@@ -699,6 +700,15 @@ bool IOAudioHDAController::sendCommand(uint32_t command, uint32_t *response) {
         IODelay(10);
     }
 
+    // Recover if a previous unresponsive codec (e.g. unpowered HDMI) left ICISBusy stuck.
+    if (wait > 1000) {
+        write16(hda::kRegICIS, 0);
+        IODelay(20);
+        write16(hda::kRegICIS, hda::kICISValid);
+        IODelay(10);
+        wait = 0;
+    }
+
     if (wait <= 1000) {
         write16(hda::kRegICIS, hda::kICISValid); // clear previous response
         write32(hda::kRegICOI, command);
@@ -711,6 +721,10 @@ bool IOAudioHDAController::sendCommand(uint32_t command, uint32_t *response) {
                 ok = true;
                 break;
             }
+            IODelay(10);
+        }
+        if (!ok) {
+            write16(hda::kRegICIS, 0);
             IODelay(10);
         }
     }
@@ -1663,34 +1677,11 @@ void IOAudioHDAController::restoreCodecBootState() {
     if (!codec || (codec->vendorID >> 16) != 0x10ec) return;
 
     uint32_t gpioRestored = 0;
-    if (hasSavedBootGPIO) {
+    if (hasSavedBootGPIO && (savedGPIOMask || savedGPIODir || savedGPIOData)) {
         sendVerb(codec->address, codec->audioGroup, hda::kVerbSetGPIOMask, savedGPIOMask, nullptr);
         sendVerb(codec->address, codec->audioGroup, hda::kVerbSetGPIODir,  savedGPIODir,  nullptr);
         sendVerb(codec->address, codec->audioGroup, hda::kVerbSetGPIOData, savedGPIOData, nullptr);
         gpioRestored = 1;
-    }
-
-    uint32_t coefsChanged = 0;
-    char diff[192] = "";
-    if (hasSavedBootCoefs && findWidget(codec, 0x20)) {
-        for (uint16_t idx = 0; idx < 128; idx++) {
-            sendVerb16(codec->address, 0x20, hda::kVerbSetCoefIndex, idx);
-            uint32_t cur = 0;
-            if (!sendVerb(codec->address, 0x20, hda::kVerbGetProcCoef, 0, &cur)) continue;
-            uint16_t cur16 = static_cast<uint16_t>(cur & 0xFFFFu);
-            if (cur16 != savedBootCoefs[idx]) {
-                sendVerb16(codec->address, 0x20, hda::kVerbSetCoefIndex, idx);
-                sendVerb16(codec->address, 0x20, hda::kVerbSetProcCoef, savedBootCoefs[idx]);
-                if (coefsChanged < 8) {
-                    char item[32];
-                    snprintf(item, sizeof(item), "%s0x%02x:%04x->%04x",
-                             coefsChanged ? " " : "", idx, cur16, savedBootCoefs[idx]);
-                    strlcat(diff, item, sizeof(diff));
-                }
-                coefsChanged++;
-            }
-        }
-        if (coefsChanged) IOSleep(10);
     }
 
     // Re-assert EAPD on all analog pins that advertise it (Dell ALC295 uses both Pin 0x14 and Pin 0x21).
@@ -1702,12 +1693,47 @@ void IOAudioHDAController::restoreCodecBootState() {
         }
     }
 
-    char summary[256];
-    snprintf(summary, sizeof(summary), "gpio=%u coefs=%u%s%s",
-             gpioRestored, coefsChanged, diff[0] ? " [" : "", diff[0] ? diff : "");
-    if (diff[0]) strlcat(summary, "]", sizeof(summary));
+    char summary[128];
+    snprintf(summary, sizeof(summary), "gpio=%u eapd=1", gpioRestored);
     setProperty("IOAudioHDAWakeRestored", summary);
     LOG("wake: restored Realtek boot state (%s)", summary);
+}
+
+void IOAudioHDAController::publishCodecDiag(const char *key) {
+    if (!registers || !pciDevice || !outputPathValid[0]) return;
+    uint16_t cmd  = pciDevice->configRead16(0x04);
+    uint8_t tcsel = pciDevice->configRead8(hda::kPCITCSEL);
+    uint8_t cgctl = pciDevice->configRead8(hda::kPCIIntelCGCTL);
+    uint16_t devc = pciDevice->configRead16(hda::kPCIIntelDEVC);
+    uint32_t gctl = read32(hda::kRegGCTL);
+    uint16_t icis = read16(hda::kRegICIS);
+    uint32_t sd   = streamBase(false, 0);
+    uint32_t sdctl = read32(sd + hda::kSDCTL0);
+    uint32_t lpib  = read32(sd + hda::kSDLPIB);
+
+    const hda::OutputPath &spk = outputPaths[0];
+    const hda::Codec *codec = findCodec(spk.codec);
+    uint32_t afgPwr = 0, dacPwr = 0, dacAmp = 0, dacStr = 0, dacFmt = 0;
+    uint32_t pinPwr = 0, pinCtl = 0, pinEapd = 0, pinAmp = 0;
+    if (codec) {
+        sendVerb(spk.codec, codec->audioGroup, hda::kVerbGetPowerState, 0, &afgPwr);
+        sendVerb(spk.codec, spk.dac, hda::kVerbGetPowerState, 0, &dacPwr);
+        sendVerb(spk.codec, spk.dac, 0xBA0, 0, &dacAmp);
+        sendVerb(spk.codec, spk.dac, 0xF06, 0, &dacStr);
+        sendVerb(spk.codec, spk.dac, 0xA00, 0, &dacFmt);
+        sendVerb(spk.codec, spk.pin, hda::kVerbGetPowerState, 0, &pinPwr);
+        sendVerb(spk.codec, spk.pin, 0xF07, 0, &pinCtl);
+        sendVerb(spk.codec, spk.pin, 0xF0C, 0, &pinEapd);
+        sendVerb(spk.codec, spk.pin, 0xBA0, 0, &pinAmp);
+    }
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "pci=%04x tc=%02x cg=%02x devc=%04x gctl=%02x icis=%02x sd=%06x lpib=%u | afg=%02x dac(p=%02x a=%02x s=%02x f=%04x) pin14(p=%02x c=%02x e=%02x a=%02x)",
+             cmd, tcsel, cgctl, devc, gctl & 0xFF, icis & 0xFF, sdctl & 0xFFFFFF, lpib,
+             afgPwr & 0xFF, dacPwr & 0xFF, dacAmp & 0xFF, dacStr & 0xFF, dacFmt & 0xFFFF,
+             pinPwr & 0xFF, pinCtl & 0xFF, pinEapd & 0xFF, pinAmp & 0xFF);
+    setProperty(key, buf);
+    LOG("%s: %s", key, buf);
 }
 
 // MARK: - Jack presence and routing
@@ -2311,12 +2337,14 @@ void IOAudioHDAController::restoreAfterWake() {
     }
     if (displayTimer) {
         displaySignature = 0;           // the codec forgot its device selection: route again
-        routeDisplayAudio();
+        if (displayPowerState() != 0) routeDisplayAudio();
+        else LOG("wake: display power well 2 is off, deferring routeDisplayAudio");
         displayTimer->setTimeoutMS(1000);
     }
 
     bool anyInput = inputEngines[0] != nullptr || inputEngines[1] != nullptr;
     setState(anyInput ? "engine-active-in-out" : "engine-active");
+    publishCodecDiag("IOAudioHDAWakeRegs");
     LOG("wake: restored");
 }
 

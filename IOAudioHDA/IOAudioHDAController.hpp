@@ -236,6 +236,7 @@ private:
     uint16_t savedBootCoefs[128] {};
     void saveCodecBootState();
     void restoreCodecBootState();
+    void publishCodecDiag(const char *key);
 
     // Jack detection (polled)
     hda::InputPath micJackPath {};
