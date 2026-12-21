@@ -461,6 +461,7 @@ bool IOAudioHDAController::startHardware() {
 
     // Configure the codec once: power, routing, pins and EAPD stay on from now on.
     chooseSampleFormats();
+    saveCodecBootState();
     setupOutputs();
 
     // Which output jacks can report a plug, then enable one output only (speakers first).
@@ -1614,6 +1615,101 @@ void IOAudioHDAController::applyRealtekHeadsetCoef(uint32_t codecAddress, bool e
     LOG("Realtek COEF 0x45 updated: 0x%04x -> 0x%04x (CTIA=%d)", static_cast<unsigned>(cur & 0xFFFF), next, enable ? 1 : 0);
 }
 
+void IOAudioHDAController::saveCodecBootState() {
+    if (!outputPathValid[0]) return;
+    const hda::Codec *codec = findCodec(outputPaths[0].codec);
+    if (!codec || (codec->vendorID >> 16) != 0x10ec) return;
+    savedBootCodec = codec->address;
+
+    // Power AFG to D0 so GPIO and vendor COEF reads reflect the live BIOS state.
+    sendVerb(codec->address, codec->audioGroup, hda::kVerbSetPowerState, 0, nullptr);
+    IOSleep(10);
+
+    uint32_t gpioCaps = 0;
+    if (getParameter(codec->address, codec->audioGroup, hda::kParamGPIOCount, &gpioCaps) && (gpioCaps & 0xFFu) > 0) {
+        uint32_t mask = 0, dir = 0, data = 0;
+        if (sendVerb(codec->address, codec->audioGroup, hda::kVerbGetGPIOMask, 0, &mask) &&
+            sendVerb(codec->address, codec->audioGroup, hda::kVerbGetGPIODir,  0, &dir) &&
+            sendVerb(codec->address, codec->audioGroup, hda::kVerbGetGPIOData, 0, &data)) {
+            savedGPIOMask = static_cast<uint8_t>(mask & 0xFFu);
+            savedGPIODir  = static_cast<uint8_t>(dir & 0xFFu);
+            savedGPIOData = static_cast<uint8_t>(data & 0xFFu);
+            hasSavedBootGPIO = true;
+            char text[96];
+            snprintf(text, sizeof(text), "count=%u mask=0x%02x dir=0x%02x data=0x%02x",
+                     static_cast<unsigned>(gpioCaps & 0xFFu), savedGPIOMask, savedGPIODir, savedGPIOData);
+            setProperty("IOAudioHDABootGPIO", text);
+            LOG("saved Realtek boot GPIO: %s", text);
+        }
+    }
+
+    if (findWidget(codec, 0x20)) {
+        uint32_t savedCount = 0;
+        for (uint16_t idx = 0; idx < 128; idx++) {
+            sendVerb16(codec->address, 0x20, hda::kVerbSetCoefIndex, idx);
+            uint32_t val = 0;
+            if (sendVerb(codec->address, 0x20, hda::kVerbGetProcCoef, 0, &val)) {
+                savedBootCoefs[idx] = static_cast<uint16_t>(val & 0xFFFFu);
+                savedCount++;
+            }
+        }
+        hasSavedBootCoefs = (savedCount == 128);
+        LOG("saved %u Realtek boot COEFs (node 0x20)", savedCount);
+    }
+}
+
+void IOAudioHDAController::restoreCodecBootState() {
+    const hda::Codec *codec = findCodec(savedBootCodec);
+    if (!codec || (codec->vendorID >> 16) != 0x10ec) return;
+
+    uint32_t gpioRestored = 0;
+    if (hasSavedBootGPIO) {
+        sendVerb(codec->address, codec->audioGroup, hda::kVerbSetGPIOMask, savedGPIOMask, nullptr);
+        sendVerb(codec->address, codec->audioGroup, hda::kVerbSetGPIODir,  savedGPIODir,  nullptr);
+        sendVerb(codec->address, codec->audioGroup, hda::kVerbSetGPIOData, savedGPIOData, nullptr);
+        gpioRestored = 1;
+    }
+
+    uint32_t coefsChanged = 0;
+    char diff[192] = "";
+    if (hasSavedBootCoefs && findWidget(codec, 0x20)) {
+        for (uint16_t idx = 0; idx < 128; idx++) {
+            sendVerb16(codec->address, 0x20, hda::kVerbSetCoefIndex, idx);
+            uint32_t cur = 0;
+            if (!sendVerb(codec->address, 0x20, hda::kVerbGetProcCoef, 0, &cur)) continue;
+            uint16_t cur16 = static_cast<uint16_t>(cur & 0xFFFFu);
+            if (cur16 != savedBootCoefs[idx]) {
+                sendVerb16(codec->address, 0x20, hda::kVerbSetCoefIndex, idx);
+                sendVerb16(codec->address, 0x20, hda::kVerbSetProcCoef, savedBootCoefs[idx]);
+                if (coefsChanged < 8) {
+                    char item[32];
+                    snprintf(item, sizeof(item), "%s0x%02x:%04x->%04x",
+                             coefsChanged ? " " : "", idx, cur16, savedBootCoefs[idx]);
+                    strlcat(diff, item, sizeof(diff));
+                }
+                coefsChanged++;
+            }
+        }
+        if (coefsChanged) IOSleep(10);
+    }
+
+    // Re-assert EAPD on all analog pins that advertise it (Dell ALC295 uses both Pin 0x14 and Pin 0x21).
+    for (int i = 0; i < 2; i++) {
+        if (!outputPathValid[i]) continue;
+        const hda::Widget *pin = findWidget(codec, outputPaths[i].pin);
+        if (pin && (pin->pinCaps & hda::kPinCapsEAPD)) {
+            sendVerb(codec->address, pin->node, hda::kVerbSetEAPD, hda::kEAPDEnable, nullptr);
+        }
+    }
+
+    char summary[256];
+    snprintf(summary, sizeof(summary), "gpio=%u coefs=%u%s%s",
+             gpioRestored, coefsChanged, diff[0] ? " [" : "", diff[0] ? diff : "");
+    if (diff[0]) strlcat(summary, "]", sizeof(summary));
+    setProperty("IOAudioHDAWakeRestored", summary);
+    LOG("wake: restored Realtek boot state (%s)", summary);
+}
+
 // MARK: - Jack presence and routing
 
 bool IOAudioHDAController::readPresence(uint32_t codecAddress, uint32_t node, bool trigger) {
@@ -2169,6 +2265,7 @@ void IOAudioHDAController::restoreAfterWake() {
 
     // Same codec setup as at start; the widget graph and paths found at start are reused.
     setupOutputs();
+    restoreCodecBootState();
     for (int i = 0; i < hda::kMaxOutputs; i++) dacUser[i] = -1;   // the engines re-attach when they resume
     if (splitOutputs) applySplitRoute();
     else              applyOutputRoute(activeOutput);

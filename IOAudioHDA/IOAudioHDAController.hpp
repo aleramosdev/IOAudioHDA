@@ -226,6 +226,17 @@ private:
     static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *sender);
     static void interruptOccurred(OSObject *owner, IOInterruptEventSource *sender, int count);
 
+    // Saved Realtek BIOS GPIO + vendor COEF state from cold boot (restored after S3 power loss)
+    bool hasSavedBootGPIO {false};
+    uint32_t savedBootCodec {0};
+    uint8_t savedGPIOMask {0};
+    uint8_t savedGPIODir {0};
+    uint8_t savedGPIOData {0};
+    bool hasSavedBootCoefs {false};
+    uint16_t savedBootCoefs[128] {};
+    void saveCodecBootState();
+    void restoreCodecBootState();
+
     // Jack detection (polled)
     hda::InputPath micJackPath {};
     bool micSwitch {false}, micPlugged {false}, micJackActive {false};
