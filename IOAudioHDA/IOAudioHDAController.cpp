@@ -1028,7 +1028,7 @@ void IOAudioHDAController::setupOutputs() {
         sendVerb(codec->address, codec->audioGroup, hda::kVerbSetPowerState, 0, nullptr);
         powered |= 1u << codec->address;
     }
-    if (powered) IOSleep(10);
+    if (powered) IOSleep(50);
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
         bool digital = outputKind[i] == hda::kKindDigital || outputKind[i] == hda::kKindHDMI;
@@ -1794,12 +1794,35 @@ void IOAudioHDAController::restoreAfterWake() {
         setState("wake-reset-failed");
         return;
     }
+    // Realtek ALC295/ALC2xx codecs need settling time after S3 power loss before
+    // AFG D0 and Class-D speaker amplifier EAPD verbs reliably latch.
+    IOSleep(50);
 
     // Same codec setup as at start; the widget graph and paths found at start are reused.
     setupOutputs();
     for (int i = 0; i < hda::kMaxOutputs; i++) dacUser[i] = -1;   // the engines re-attach when they resume
     if (splitOutputs) applySplitRoute();
     else              applyOutputRoute(activeOutput);
+
+    // Re-assert speaker EAPD + PinControl + unmute after settling (fixes silent
+    // internal speakers on Dell Realtek ALC295 after S3 wake).
+    bool headphonesIn = outputPathValid[1] && outputPresence[1] && outputPlugged[1];
+    if (outputPathValid[0] && !headphonesIn && (splitOutputs || activeOutput == 0)) {
+        const hda::OutputPath &spk = outputPaths[0];
+        const hda::Codec *codec = findCodec(spk.codec);
+        const hda::Widget *pin = codec ? findWidget(codec, spk.pin) : nullptr;
+        if (codec && pin) {
+            IOSleep(20);
+            setPowerD0(codec, pin);
+            if (pin->pinCaps & hda::kPinCapsEAPD) {
+                sendVerb(spk.codec, spk.pin, hda::kVerbSetEAPD, hda::kEAPDEnable, nullptr);
+                IOSleep(10);
+            }
+            sendVerb(spk.codec, spk.pin, hda::kVerbSetPinControl, hda::kPinControlOut, nullptr);
+            if (pin->caps & hda::kWidgetCapsOutAmp) unmuteOutputAmp(codec, pin);
+            LOG("wake: speaker EAPD + pin 0x%02x re-asserted", spk.pin);
+        }
+    }
     if (inputEngine) {
         setupInput();
         setupMicJack();
