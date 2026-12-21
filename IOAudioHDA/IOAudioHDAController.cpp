@@ -402,12 +402,19 @@ bool IOAudioHDAController::createAudioDevices() {
         // speakers, headphones. When the headphone jack reports plugs, the Headphones device is
         // only added while headphones are plugged in (see syncHeadphoneDevice).
         hotplugHeadphones = outputPathValid[1] && outputPresence[1] && numMenuOutputs >= 2;
-        hotplugHDMI = outputPathValid[0] && numMenuOutputs >= 2;
+        // Hotplug only Intel HDMI outputs, and only beside an analog output:
+        // Radeon/AMD and GPU-only controllers keep their devices as before.
+        hotplugHDMI = false;
+        if (outputPathValid[0] && numMenuOutputs >= 2) {
+            for (int i = 0; i < hda::kMaxOutputs; i++) {
+                if (isIntelHDMIOutput(i)) { hotplugHDMI = true; break; }
+            }
+        }
         for (int k = 0; k < numMenuOutputs; k++) {
             int i = menuOrder[k];
             if (!outputPathValid[i]) continue;
             if (i == 1 && hotplugHeadphones) continue;
-            if (hotplugHDMI && outputKind[i] == hda::kKindHDMI) continue;
+            if (hotplugHDMI && isIntelHDMIOutput(i)) continue;
             IOAudioHDAEngine *outputEngine = new IOAudioHDAEngine;
             if (!outputEngine || !outputEngine->initWithController(this, false, i) ||
                 activateAudioEngine(outputEngine) != kIOReturnSuccess) {
@@ -1028,7 +1035,7 @@ void IOAudioHDAController::setupOutputs() {
     uint32_t powered = 0;
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
-        if (hdmiPowerOff && outputKind[i] == hda::kKindHDMI) continue;
+        if (hdmiPowerOff && isIntelHDMIOutput(i)) continue;
         const hda::Codec *codec = findCodec(outputPaths[i].codec);
         if (!codec || (powered & (1u << codec->address))) continue;
         sendVerb(codec->address, codec->audioGroup, hda::kVerbSetPowerState, 0, nullptr);
@@ -1037,7 +1044,7 @@ void IOAudioHDAController::setupOutputs() {
     if (powered) IOSleep(10);
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
-        if (hdmiPowerOff && outputKind[i] == hda::kKindHDMI) continue;
+        if (hdmiPowerOff && isIntelHDMIOutput(i)) continue;
         bool digital = outputKind[i] == hda::kKindDigital || outputKind[i] == hda::kKindHDMI;
         uint16_t format = streamFormatFor(false, groupOf(i));
         configurePath(outputPaths[i], format, i == hda::kOutputHeadphones, digital);
@@ -1691,10 +1698,16 @@ void IOAudioHDAController::syncHeadphoneDevice() {
     }
 }
 
+bool IOAudioHDAController::isIntelHDMIOutput(int index) const {
+    if (!outputPathValid[index] || outputKind[index] != hda::kKindHDMI) return false;
+    const hda::Codec *codec = findCodec(outputPaths[index].codec);
+    return codec && (codec->vendorID >> 16) == 0x8086;
+}
+
 void IOAudioHDAController::syncHDMIDevices(bool connected) {
     if (!splitOutputs || !hotplugHDMI) return;
     for (int i = 0; i < hda::kMaxOutputs; i++) {
-        if (!outputPathValid[i] || outputKind[i] != hda::kKindHDMI) continue;
+        if (!isIntelHDMIOutput(i)) continue;
         IOAudioHDAEngine *hdmi = groupEngine[i];
         if (connected && !hdmi) {
             hdmi = new IOAudioHDAEngine;

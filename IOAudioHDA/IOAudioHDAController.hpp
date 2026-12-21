@@ -225,6 +225,7 @@ private:
     static void jackTimerFired(OSObject *owner, IOTimerEventSource *sender);
     void pollJacks();
     void syncHeadphoneDevice();
+    bool isIntelHDMIOutput(int index) const;   // HDMI output on an Intel display codec (vendor 0x8086)
     void syncHDMIDevices(bool connected);
 
     // Graft onto macOS's IOAudioFamily, then create the audio devices
