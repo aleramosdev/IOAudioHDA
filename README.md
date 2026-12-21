@@ -95,6 +95,7 @@ The trade-off: a hand-made AppleALC layout can include fixes for one specific ma
 | Desktop, AMD `1002:ab38` HDMI (tester Makasrock) | — | Realtek ALC897 | Tahoe 26 | Clover | Playback, AMD HDMI audio |
 | Intel NUC5, i3-5010U (tester LockDown) | Intel Wildcat Point-LP `8086:9ca0` | Realtek ALC283 `0x10ec0283` | Ventura 13.7.8 | — | Playback, headphone jack, microphone, Intel HDMI audio |
 | Generic All-in-One 3, Ivy Bridge, i3-3110M (tester LockDown) | Intel 7 Series `8086:1e20` | Realtek ALC662 `0x10ec0662` | Monterey 12.7.6 | — | Playback, Intel HDMI audio (`8086:2806`), Line Out, microphone |
+| Gigabyte B760M D2H, Radeon RX 6600 XT (tester wppley) | Intel B760 | Realtek ALC897 | Tahoe 26 | OpenCore | Working |
 
 Reports for other controllers and codecs are welcome.
 
