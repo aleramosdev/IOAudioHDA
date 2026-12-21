@@ -1019,10 +1019,14 @@ uint16_t IOAudioHDAController::streamFormatFor(bool input, int group) const {
 }
 
 void IOAudioHDAController::setupOutputs() {
+    // On Skylake..Comet Lake (Gen9) during DarkWake, graphics Power Well 2 is off
+    // so the Intel HDMI codec will not answer verbs; skip HDMI verbs until display wakes.
+    bool hdmiPowerOff = (displayPowerState() == 0);
     // Audio function group of each codec used to D0 once, then give it time to settle.
     uint32_t powered = 0;
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
+        if (hdmiPowerOff && outputKind[i] == hda::kKindHDMI) continue;
         const hda::Codec *codec = findCodec(outputPaths[i].codec);
         if (!codec || (powered & (1u << codec->address))) continue;
         sendVerb(codec->address, codec->audioGroup, hda::kVerbSetPowerState, 0, nullptr);
@@ -1031,6 +1035,7 @@ void IOAudioHDAController::setupOutputs() {
     if (powered) IOSleep(10);
     for (int i = 0; i < hda::kMaxOutputs; i++) {
         if (!outputPathValid[i]) continue;
+        if (hdmiPowerOff && outputKind[i] == hda::kKindHDMI) continue;
         bool digital = outputKind[i] == hda::kKindDigital || outputKind[i] == hda::kKindHDMI;
         uint16_t format = streamFormatFor(false, groupOf(i));
         configurePath(outputPaths[i], format, i == hda::kOutputHeadphones, digital);
@@ -1820,7 +1825,8 @@ void IOAudioHDAController::restoreAfterWake() {
     }
     if (displayTimer) {
         displaySignature = 0;           // the codec forgot its device selection: route again
-        routeDisplayAudio();
+        if (displayPowerState() != 0) routeDisplayAudio();
+        else LOG("wake: display power well 2 is off (DarkWake), deferring HDMI routing");
         displayTimer->setTimeoutMS(1000);
     }
 
